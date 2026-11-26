@@ -26,21 +26,55 @@ DEFAULT_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:media"
 FALLBACK_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:latest"
 
 
+def resolve_default_dest(source_dir: Path | str) -> Path:
+    """Resolve default library destination when --dest is omitted.
+
+    If `source_dir` is located inside a `Downloads` directory, route output to
+    the sibling `Media` directory instead of creating library folders inside
+    `Downloads`. Otherwise fall back to `source_dir.parent`.
+    """
+    resolved = Path(source_dir).resolve()
+    parts = resolved.parts
+    for idx, part in enumerate(parts):
+        if part.lower() == "downloads" and idx > 0:
+            storage_root = Path(*parts[:idx])
+            for candidate in ("Media", "media"):
+                candidate_path = storage_root / candidate
+                if candidate_path.is_dir():
+                    return candidate_path
+            return storage_root / "Media"
+    return resolved.parent
+
+
+def default_quality_for_encoder(encoder: str) -> int:
+    """Return sensible default quality parameter for the given encoder.
+
+    VA-API AV1 (`av1_vaapi`) uses `-global_quality` on the 0-255 AV1 quantizer
+    index scale (where 28 is near-lossless and bloats files); 85 targets good
+    size reduction. Other encoders (HEVC/NVENC/CPU) use 0-51/0-63 where 28 is standard.
+    """
+    return 85 if encoder == "av1_vaapi" else 28
+
+
 def build_host_profile(
     source_dir: Path,
-    dest_dir: Path,
+    dest_dir: Path | None = None,
     mode: str = "link",
-    quality: int = 28,
+    quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
 ) -> dict:
     """Build host hardware and storage context for the sandbox agent."""
     gpu = detect_gpu()
+    resolved_dest = dest_dir.resolve() if dest_dir is not None else resolve_default_dest(source_dir)
+    effective_quality = (
+        quality if quality is not None else default_quality_for_encoder(gpu.recommended_encoder)
+    )
     return {
         "host_input_path": str(source_dir.resolve()),
-        "host_output_path": str(dest_dir.resolve()),
+        "host_output_path": str(resolved_dest),
         "mode": mode,
-        "quality": quality,
+        "quality": effective_quality,
         "max_bitrate": max_bitrate,
         "force_reencode": force_reencode,
         "gpu": gpu.to_dict(),
@@ -105,10 +139,10 @@ def get_effective_image(custom_image: str | None = None) -> str:
 
 def run_sandbox_planner(
     source_dir: Path | str,
-    dest_dir: Path | str,
+    dest_dir: Path | str | None,
     out_dir: Path | str,
     mode: str = "link",
-    quality: int = 28,
+    quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
     headless: bool = False,
@@ -127,7 +161,7 @@ def run_sandbox_planner(
         (returncode, plan_json_path or None)
     """
     src = Path(source_dir).resolve()
-    dst = Path(dest_dir).resolve()
+    dst = Path(dest_dir).resolve() if dest_dir is not None else resolve_default_dest(src)
     out = Path(out_dir).resolve()
     workspace = out.parent / "workspace"
 

@@ -111,12 +111,13 @@ Examples:
         default="p6",
         help="Encoding preset (e.g. p1-p7 for NVENC, 1-8 for SVT-AV1, default: p6).",
     )
+    env_quality = os.environ.get("OPERATE_QUALITY") or os.environ.get("OPERATE_NVENC_QP")
     encoder_group.add_argument(
         "-q", "--quality", "--qp",
         dest="quality",
         type=int,
-        default=int(os.environ.get("OPERATE_NVENC_QP", "28")),
-        help="Constant quality parameter (global_quality for VA-API, QP for NVENC, CRF for CPU. Default: 28).",
+        default=int(env_quality) if env_quality else None,
+        help="Constant quality parameter (global_quality for VA-API: default 85 for AV1 / 28 for HEVC; QP for NVENC, CRF for CPU: default 28).",
     )
     encoder_group.add_argument(
         "--device",

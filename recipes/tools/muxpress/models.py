@@ -64,18 +64,26 @@ class EncoderSettings:
     backend: str = "vaapi"  # "vaapi", "nvenc", "qsv", "software"
     codec: str = "av1"      # "av1", "hevc", "h264"
     preset: str = "p6"
-    quality: int = 28       # Unified parameter: global_quality (VA-API), qp (NVENC), crf (CPU)
+    quality: int | None = None  # Unified parameter: global_quality (VA-API), qp (NVENC), crf (CPU)
     device: str | None = None  # e.g. "/dev/dri/renderD128" for VA-API, "0" for NVENC
     force_reencode: bool = False
-    qp: int = 28
+    qp: int | None = None
     gpu: int = 0
     force_hevc: bool = False
 
     def __post_init__(self):
+        default_q = 85 if (self.backend == "vaapi" and self.codec.lower() == "av1") else 28
         # Sync backward-compatible fields
-        if self.qp != 28 and self.quality == 28:
+        if self.quality is None and self.qp is None:
+            self.quality = default_q
+            self.qp = default_q
+        elif self.quality is None:
             self.quality = self.qp
-        elif self.quality != 28 and self.qp == 28:
+        elif self.qp is None:
+            self.qp = self.quality
+        elif self.qp != default_q and self.quality == default_q:
+            self.quality = self.qp
+        elif self.quality != default_q and self.qp == default_q:
             self.qp = self.quality
 
         if self.force_hevc:

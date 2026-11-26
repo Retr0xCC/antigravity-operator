@@ -25,6 +25,24 @@ class PlanError(Exception):
     """Raised when plan validation or execution fails."""
 
 
+def _is_same_file(src: Path, dst: Path) -> bool:
+    """Return True if src and dst resolve to the same path or underlying inode."""
+    try:
+        if src.resolve() == dst.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        return dst.exists() and os.path.samefile(src, dst)
+    except OSError:
+        return False
+
+
+def _default_quality_for_encoder(encoder: str) -> int:
+    """Return default quality parameter for an encoder (85 for av1_vaapi, 28 otherwise)."""
+    return 85 if encoder == "av1_vaapi" else 28
+
+
 def load_plan(plan_path: Path | str) -> dict[str, Any]:
     """Read and parse plan.json."""
     p = Path(plan_path)
@@ -105,13 +123,11 @@ def execute_action(
         if dry_run:
             return True
 
-        if dst.exists():
-            try:
-                if os.path.samefile(src, dst):
-                    report(f"  [OK] Already linked: {dst.name}")
-                    return True
-            except OSError:
-                pass
+        if _is_same_file(src, dst):
+            report(f"  [OK] Already linked: {dst.name}")
+            return True
+
+        if dst.exists() or dst.is_symlink():
             dst.unlink()
 
         try:
@@ -151,11 +167,18 @@ def execute_action(
 
         try:
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
-            if res.returncode != 0:
-                report(f"  [ERROR] Remux failed: {res.stderr.decode('utf-8', errors='ignore')[:200]}")
+            if res.returncode != 0 or not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
+                err_msg = (
+                    res.stderr.decode("utf-8", errors="ignore")[:200]
+                    if res.returncode != 0
+                    else "empty output file"
+                )
+                report(f"  [ERROR] Remux failed: {err_msg}")
                 if tmp_dst.exists():
                     tmp_dst.unlink()
                 return False
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
             os.replace(tmp_dst, dst)
             return True
         except Exception as e:
@@ -168,7 +191,9 @@ def execute_action(
         backend = action.get("backend", "vaapi")
         encoder = action.get("encoder", "av1_vaapi")
         device = action.get("device", "/dev/dri/renderD128")
-        quality = action.get("quality", 28)
+        default_quality = _default_quality_for_encoder(encoder)
+        raw_quality = action.get("quality")
+        quality = default_quality if raw_quality is None else raw_quality
         report(f"[TRANSCODE] {src.name} ({encoder}, Q={quality}) -> {dst}")
         if dry_run:
             return True
@@ -189,7 +214,8 @@ def execute_action(
                 "-i", str(src),
                 "-vf", "format=nv12|vaapi,hwupload",
                 "-c:v", encoder,
-                "-qp", str(quality),
+                "-rc_mode", "CQP",
+                "-global_quality", str(quality),
                 "-c:a", "copy",
                 "-c:s", "copy",
                 str(tmp_dst),
@@ -217,8 +243,13 @@ def execute_action(
 
         try:
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
-            if res.returncode != 0:
-                report(f"  [ERROR] Transcode failed: {res.stderr.decode('utf-8', errors='ignore')[:200]}")
+            if res.returncode != 0 or not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
+                err_msg = (
+                    res.stderr.decode("utf-8", errors="ignore")[:200]
+                    if res.returncode != 0
+                    else "empty output file"
+                )
+                report(f"  [ERROR] Transcode failed: {err_msg}")
                 if tmp_dst.exists():
                     tmp_dst.unlink()
                 return False
@@ -227,13 +258,24 @@ def execute_action(
             orig_size = src.stat().st_size
             comp_size = tmp_dst.stat().st_size
             if comp_size >= orig_size and not action.get("force_keep", False):
-                report(f"  [ROLLBACK] Transcoded size ({comp_size} B) >= Original ({orig_size} B). Keeping hardlink.")
+                report(f"  [ROLLBACK] Transcoded size ({comp_size} B) >= Original ({orig_size} B). Keeping original.")
                 tmp_dst.unlink()
-                if dst.exists():
-                    dst.unlink()
-                os.link(src, dst)
+                # Preserve dst if it already exists (in-place src == dst or existing hardlink).
+                # Only create a hardlink when dst does not exist yet (e.g. fresh Downloads -> Media ingest).
+                if not dst.exists() and not dst.is_symlink() and not _is_same_file(src, dst):
+                    try:
+                        os.link(src, dst)
+                    except OSError as e:
+                        if e.errno == 18:  # EXDEV
+                            shutil.copy2(src, dst)
+                        else:
+                            raise
                 return True
 
+            # [COMMIT] Verified tmp_dst is non-empty and smaller (or force_keep=True).
+            # Unlink dst before os.replace so hardlinked sources keep their original inode intact.
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
             os.replace(tmp_dst, dst)
             saved_mb = (orig_size - comp_size) / (1024 * 1024)
             report(f"  [SAVED] {saved_mb:.1f} MB saved! Committed: {dst.name}")

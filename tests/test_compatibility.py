@@ -1,15 +1,18 @@
 """Host compatibility and plan engine test suite for Antigravity Media Operator."""
 
 import json
+import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.cli import cmd_doctor
-from core.gpu import detect_gpu
-from core.launcher import build_host_profile, resolve_kit_path
-from core.plan import execute_plan, load_plan, validate_plan, PlanError
+from core.gpu import GPUInfo, detect_gpu
+from core.launcher import build_host_profile, resolve_default_dest, resolve_kit_path
+from core.plan import execute_action, execute_plan, load_plan, validate_plan, PlanError
 
 
 class TestHostCompatibility(unittest.TestCase):
@@ -122,6 +125,207 @@ class TestHostCompatibility(unittest.TestCase):
         content = master_agents.read_text(encoding="utf-8")
         self.assertIn("IMDb", content)
         self.assertIn("site:imdb.com", content)
+
+    def test_resolve_default_dest_downloads_to_media(self):
+        """When --dest is omitted for a path inside Downloads, target sibling Media."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dl_show = root / "Downloads" / "Torrents" / "SomeShow"
+            dl_show.mkdir(parents=True)
+
+            # Even before Media exists, resolve_default_dest must target sibling Media
+            self.assertEqual(resolve_default_dest(dl_show), (root / "Media").resolve())
+
+            # When lowercase media exists (and Media does not), reuse existing media
+            lowercase_media = root / "media"
+            lowercase_media.mkdir()
+            self.assertEqual(resolve_default_dest(dl_show), lowercase_media.resolve())
+
+            # For paths outside Downloads (e.g. Media/TV/Show), fall back to src.parent
+            media_tv = root / "media" / "TV"
+            media_show = media_tv / "SomeShow (2024)"
+            media_show.mkdir(parents=True)
+            self.assertEqual(resolve_default_dest(media_show), media_tv.resolve())
+
+    def test_build_host_profile_av1_vaapi_default_quality(self):
+        """Default quality should be 85 for av1_vaapi and 28 for other encoders."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "Downloads" / "Show"
+            src.mkdir(parents=True)
+
+            av1_gpu = GPUInfo(
+                vendor="amd",
+                name="AMD Radeon RX 7800 XT",
+                device_path="/dev/dri/renderD128",
+                supported_codecs=["av1", "hevc", "h264"],
+                recommended_codec="av1",
+                recommended_encoder="av1_vaapi",
+                backend="vaapi",
+                is_hardware=True,
+            )
+            with patch("core.launcher.detect_gpu", return_value=av1_gpu):
+                profile = build_host_profile(source_dir=src)
+                self.assertEqual(profile["quality"], 85)
+                self.assertEqual(profile["host_output_path"], str((Path(tmpdir) / "Media").resolve()))
+
+            hevc_gpu = GPUInfo(
+                vendor="nvidia",
+                name="NVIDIA RTX 3080",
+                supported_codecs=["hevc", "h264"],
+                recommended_codec="hevc",
+                recommended_encoder="hevc_nvenc",
+                backend="nvenc",
+                is_hardware=True,
+            )
+            with patch("core.launcher.detect_gpu", return_value=hevc_gpu):
+                profile = build_host_profile(source_dir=src)
+                self.assertEqual(profile["quality"], 28)
+
+    def test_transcode_inplace_rollback_preserves_original(self):
+        """In-place transcode rollback (src == dst, new >= orig) must NOT delete original."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            media_file = Path(tmpdir) / "Show S01E01.mkv"
+            original_bytes = b"ORIGINAL_DATA_" * 100
+            media_file.write_bytes(original_bytes)
+            orig_ino = media_file.stat().st_ino
+
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                tmp_out = Path(cmd[-1])
+                # Write a larger output file to trigger [ROLLBACK]
+                tmp_out.write_bytes(b"BLOATED_OUTPUT_" * 200)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok = execute_action({
+                    "type": "transcode",
+                    "src": str(media_file),
+                    "dst": str(media_file),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                })
+
+            self.assertTrue(ok)
+            self.assertTrue(media_file.exists(), "Original file must survive rollback!")
+            self.assertEqual(media_file.read_bytes(), original_bytes)
+            self.assertEqual(media_file.stat().st_ino, orig_ino)
+            self.assertFalse(media_file.with_suffix(".transcoding.tmp.mkv").exists())
+            # Verify av1_vaapi uses -rc_mode CQP -global_quality 85 by default
+            self.assertIn("-rc_mode", captured_cmds[0])
+            self.assertIn("-global_quality", captured_cmds[0])
+            gq_idx = captured_cmds[0].index("-global_quality")
+            self.assertEqual(captured_cmds[0][gq_idx + 1], "85")
+
+    def test_transcode_hardlink_rollback_and_commit(self):
+        """Hardlinked transcode preserves hardlink on rollback and breaks inode on commit."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "Downloads" / "ep01.mkv"
+            dst = root / "Media" / "Show S01E01.mkv"
+            src.parent.mkdir(parents=True)
+            dst.parent.mkdir(parents=True)
+
+            orig_bytes = b"ORIGINAL_VIDEO_" * 100
+            src.write_bytes(orig_bytes)
+            os.link(src, dst)
+            orig_ino = src.stat().st_ino
+            self.assertEqual(dst.stat().st_ino, orig_ino)
+
+            # 1. Rollback: bloated output keeps existing hardlink intact
+            def fake_run_bloated(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"LARGER_" * 400)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run_bloated):
+                ok = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                    "quality": 85,
+                })
+
+            self.assertTrue(ok)
+            self.assertTrue(src.exists() and dst.exists())
+            self.assertEqual(dst.stat().st_ino, orig_ino)
+            self.assertEqual(dst.read_bytes(), orig_bytes)
+
+            # 2. Commit: smaller output unlinks dst first and keeps src inode untouched
+            small_bytes = b"COMPRESSED_AV1"
+            def fake_run_smaller(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(small_bytes)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run_smaller):
+                ok = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                    "quality": 85,
+                })
+
+            self.assertTrue(ok)
+            self.assertEqual(src.read_bytes(), orig_bytes)
+            self.assertEqual(src.stat().st_ino, orig_ino)
+            self.assertEqual(dst.read_bytes(), small_bytes)
+            self.assertNotEqual(dst.stat().st_ino, orig_ino)
+
+    def test_transcode_ingest_rollback_and_empty_output(self):
+        """Fresh ingest rollback creates hardlink; empty ffmpeg output fails without touching dst."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "Downloads" / "ep02.mkv"
+            dst = root / "Media" / "Show S01E02.mkv"
+            src.parent.mkdir(parents=True)
+            dst.parent.mkdir(parents=True)
+            orig_bytes = b"SOURCE_BYTES_" * 50
+            src.write_bytes(orig_bytes)
+
+            def fake_run_empty(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run_empty):
+                ok_empty = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(src),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                })
+            self.assertFalse(ok_empty)
+            self.assertEqual(src.read_bytes(), orig_bytes)
+            self.assertFalse(src.with_suffix(".transcoding.tmp.mkv").exists())
+
+            def fake_run_larger(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"TOO_BIG_" * 200)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run_larger):
+                ok_rb = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                })
+            self.assertTrue(ok_rb)
+            self.assertTrue(dst.exists())
+            self.assertEqual(dst.stat().st_ino, src.stat().st_ino)
+
+    def test_link_samefile_noop(self):
+        """Link action with src == dst must succeed without unlinking the file."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            f = Path(tmpdir) / "ep01.mkv"
+            f.write_bytes(b"KEEP_ME")
+            ok = execute_action({"type": "link", "src": str(f), "dst": str(f)})
+            self.assertTrue(ok)
+            self.assertEqual(f.read_bytes(), b"KEEP_ME")
 
 
 if __name__ == "__main__":

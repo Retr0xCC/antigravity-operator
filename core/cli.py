@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from core.gpu import detect_gpu
-from core.launcher import run_sandbox_planner, resolve_kit_path
+from core.launcher import resolve_default_dest, resolve_kit_path, run_sandbox_planner
 from core.plan import execute_plan, load_plan, validate_plan, PlanError
 
 
@@ -71,7 +71,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_plan(args: argparse.Namespace) -> int:
     """Run read-only sandbox planning to produce plan.json and summary.md."""
     src = Path(args.source).resolve()
-    dst = Path(args.dest or src.parent).resolve()
+    dst = Path(args.dest).resolve() if args.dest else resolve_default_dest(src)
     out = Path(args.out or (Path.cwd() / "out")).resolve()
 
     ret, plan_file = run_sandbox_planner(
@@ -120,7 +120,7 @@ def cmd_apply(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     """Full workflow: generate plan in read-only sandbox, then prompt to apply on host."""
     src = Path(args.source).resolve()
-    dst = Path(args.dest or src.parent).resolve()
+    dst = Path(args.dest).resolve() if args.dest else resolve_default_dest(src)
     out = Path(args.out or (Path.cwd() / "out")).resolve()
 
     ret, plan_file = run_sandbox_planner(
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--dest", "-d", help="Target library destination directory on host")
         p.add_argument("--out", "-o", default="./out", help="Output directory for generated plan (default: ./out)")
         p.add_argument("--mode", "-m", choices=["link", "remux", "compress", "full"], default="link", help="Operating mode (default: link)")
-        p.add_argument("--quality", "-q", type=int, default=28, help="Transcode target quality (QP/CRF, default: 28)")
+        p.add_argument("--quality", "-q", type=int, default=None, help="Transcode target quality (global_quality/QP/CRF; default: 85 for av1_vaapi, 28 otherwise)")
         p.add_argument("--max-bitrate", type=int, help="Maximum video bitrate threshold in kbps")
         p.add_argument("--force-reencode", action="store_true", help="Force re-encoding even if codec matches")
         p.add_argument("--image", help="Docker image for sandbox planner (default: auto-detected)")

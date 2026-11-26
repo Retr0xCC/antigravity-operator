@@ -56,6 +56,7 @@ Use the pre-installed tools inside the sandbox:
 - `mkvmerge -i "<file>"` to inspect embedded audio, subtitles, and attachment tracks.
 
 ### Classification Categories & Directory Schemas:
+(Note: if `host_output_path` already ends with `/Movies`, `/TV`, or `/Books`, do not duplicate that category subfolder.)
 1. **Movies**:
    - Destination: `{host_output_path}/Movies/{IMDb Title} ({Year})/{IMDb Title} ({Year}).mkv`
 2. **TV Series & Anime**:
@@ -76,6 +77,7 @@ Use the pre-installed tools inside the sandbox:
   Use `type: "remux"`. Combines video + companion audio tracks (`.mka`, `.ac3`) + external subtitles (`.ass`, `.srt`) + fonts (`.ttf`, `.otf`) into a single container without re-encoding (stream copy `-c copy`).
 - **`compress` mode**:
   Use `type: "transcode"`. Applies host hardware acceleration (AV1 / HEVC) based on `host_profile.json`.
+  - Use the `quality` value from `host_profile.json`. Note: for `av1_vaapi`, `-global_quality` uses the 0–255 AV1 quantizer scale (default `85`), NOT the 0–51/0–63 scale (`28` is near-lossless and inflates file sizes).
   - If a file is already encoded in the target codec and bitrate is below `max_bitrate`, keep it as `link` unless `force_reencode` is true.
 - **`full` mode**:
   Remux companion tracks and transcode video in a unified action.

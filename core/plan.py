@@ -164,6 +164,8 @@ def _build_audio_ffmpeg_args(
         eff_ch = audio_channels if (audio_channels and audio_channels > 0) else 2
         eff_br = norm_br or _default_audio_bitrate(codec, eff_ch)
         args = ["-c:a", enc_name, "-b:a", eff_br]
+        if codec == "opus":
+            args.extend(["-vbr", "on"])
         if audio_channels and audio_channels > 0:
             args.extend(["-ac", str(audio_channels)])
         return args
@@ -195,6 +197,8 @@ def _build_audio_ffmpeg_args(
                 continue
 
         args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
+        if codec == "opus":
+            args.extend([f"-vbr:a:{idx}", "on"])
         if downmix:
             args.extend([f"-ac:a:{idx}", str(audio_channels)])
         elif codec == "opus":
@@ -337,11 +341,8 @@ def execute_action(
         try:
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
             if res.returncode != 0 or not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
-                err_msg = (
-                    res.stderr.decode("utf-8", errors="ignore")[:200]
-                    if res.returncode != 0
-                    else "empty output file"
-                )
+                raw_err = res.stderr.decode("utf-8", errors="ignore").strip()
+                err_msg = raw_err[-600:] if res.returncode != 0 and raw_err else "empty output file"
                 report(f"  [ERROR] Remux failed: {err_msg}")
                 if tmp_dst.exists():
                     tmp_dst.unlink()
@@ -386,82 +387,53 @@ def execute_action(
             audio_channels=audio_channels,
             force_reencode=force_reencode,
         )
-        cmd: list[str] = [ffmpeg, "-y"]
+        cmd: list[str] = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "warning"]
+        common_maps = ["-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c:v", "copy"]
+        common_tail = [*audio_args, "-c:s", "copy", "-c:t", "copy", str(tmp_dst)]
 
         if video_copy:
-            cmd.extend([
-                "-i", str(src),
-                "-map", "0:v",
-                "-map", "0:a?",
-                "-map", "0:s?",
-                "-map", "0:t?",
-                "-c:v", "copy",
-                *audio_args,
-                "-c:s", "copy",
-                "-c:t", "copy",
-                str(tmp_dst),
-            ])
+            cmd.extend(["-i", str(src), *common_maps, *common_tail])
         elif backend == "vaapi":
             device = action.get("device", "/dev/dri/renderD128")
             dev_str = device if (device and os.path.exists(device)) else "/dev/dri/renderD128"
+            # Decode in software and upload via pad+format to avoid hwaccel_output_format
+            # breaking embedded PNG/MJPEG cover streams (v:1/v:2) or 10-bit/unaligned frames.
             cmd.extend([
-                "-hwaccel", "vaapi",
                 "-vaapi_device", dev_str,
-                "-hwaccel_output_format", "vaapi",
                 "-i", str(src),
-                "-map", "0:v",
-                "-map", "0:a?",
-                "-map", "0:s?",
-                "-map", "0:t?",
-                "-c:v", "copy",
+                *common_maps,
                 "-c:v:0", encoder,
-                "-filter:v:0", "format=nv12|vaapi,hwupload",
-                "-rc_mode", "CQP",
-                "-global_quality", str(quality),
-                *audio_args,
-                "-c:s", "copy",
-                "-c:t", "copy",
-                str(tmp_dst),
+                "-filter:v:0", "pad=ceil(iw/16)*16:ceil(ih/2)*2,format=nv12|p010,hwupload",
+                "-rc_mode:v:0", "CQP",
+                "-global_quality:v:0", str(quality),
+                *common_tail,
             ])
         elif backend == "nvenc":
             cmd.extend([
                 "-hwaccel", "cuda",
                 "-i", str(src),
-                "-map", "0:v",
-                "-map", "0:a?",
-                "-map", "0:s?",
-                "-map", "0:t?",
-                "-c:v", "copy",
+                *common_maps,
                 "-c:v:0", encoder,
-                "-cq", str(quality),
-                *audio_args,
-                "-c:s", "copy",
-                "-c:t", "copy",
-                str(tmp_dst),
+                "-cq:v:0", str(quality),
+                *common_tail,
             ])
         else:
             # Software fallback
             cmd.extend([
                 "-i", str(src),
-                "-map", "0:v",
-                "-map", "0:a?",
-                "-map", "0:s?",
-                "-map", "0:t?",
-                "-c:v", "copy",
+                *common_maps,
                 "-c:v:0", encoder,
-                "-crf", str(quality),
-                *audio_args,
-                "-c:s", "copy",
-                "-c:t", "copy",
-                str(tmp_dst),
+                "-crf:v:0", str(quality),
+                *common_tail,
             ])
 
         try:
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
             if res.returncode != 0 or not tmp_dst.is_file() or tmp_dst.stat().st_size == 0:
+                raw_err = res.stderr.decode("utf-8", errors="ignore").strip()
                 err_msg = (
-                    res.stderr.decode("utf-8", errors="ignore")[:200]
-                    if res.returncode != 0
+                    raw_err[-600:]
+                    if res.returncode != 0 and raw_err
                     else "empty output file"
                 )
                 report(f"  [ERROR] Transcode failed: {err_msg}")

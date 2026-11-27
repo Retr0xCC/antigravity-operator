@@ -74,6 +74,8 @@ def build_audio_args(
         eff_ch = target_ch_opt or 2
         eff_br = settings.audio_bitrate or _default_audio_bitrate(codec, eff_ch)
         args = ["-c:a", enc_name, "-b:a", eff_br]
+        if codec == "opus":
+            args.extend(["-vbr", "on"])
         if target_ch_opt:
             args.extend(["-ac", str(target_ch_opt)])
         return args
@@ -98,6 +100,8 @@ def build_audio_args(
             continue
 
         args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
+        if codec == "opus":
+            args.extend([f"-vbr:a:{idx}", "on"])
         if downmix and target_ch_opt:
             args.extend([f"-ac:a:{idx}", str(target_ch_opt)])
         elif codec == "opus":
@@ -160,9 +164,9 @@ def build_vaapi_command(
         "-c:t", "copy",
         *audio_args,
         "-c:v:0", enc_name,
-        "-filter:v:0", "format=nv12|p010,hwupload",
-        "-rc_mode", "CQP",
-        "-global_quality", str(settings.quality),
+        "-filter:v:0", "pad=ceil(iw/16)*16:ceil(ih/2)*2,format=nv12|p010,hwupload",
+        "-rc_mode:v:0", "CQP",
+        "-global_quality:v:0", str(settings.quality),
     ]
 
     cmd.append(str(temp_output))
@@ -197,11 +201,11 @@ def build_nvenc_command(
         "-c:t", "copy",
         *audio_args,
         "-c:v:0", enc_name,
-        "-profile:v", "main10",
-        "-pix_fmt", "p010le",
-        "-preset", settings.preset,
-        "-rc", "constqp",
-        "-qp", str(settings.quality),
+        "-profile:v:0", "main10",
+        "-pix_fmt:v:0", "p010le",
+        "-preset:v:0", settings.preset,
+        "-rc:v:0", "constqp",
+        "-qp:v:0", str(settings.quality),
     ]
 
     if settings.gpu is not None and str(settings.gpu) != "0":
@@ -221,13 +225,13 @@ def build_software_command(
 
     if codec == "av1":
         enc_name = "libsvtav1"
-        quality_args = ["-crf", str(settings.quality), "-preset", "6", "-pix_fmt", "yuv420p10le"]
+        quality_args = ["-crf:v:0", str(settings.quality), "-preset:v:0", "6", "-pix_fmt:v:0", "yuv420p10le"]
     elif codec in ("hevc", "h265"):
         enc_name = "libx265"
-        quality_args = ["-crf", str(settings.quality), "-preset", "medium", "-pix_fmt", "yuv420p10le"]
+        quality_args = ["-crf:v:0", str(settings.quality), "-preset:v:0", "medium", "-pix_fmt:v:0", "yuv420p10le"]
     else:
         enc_name = "libx264"
-        quality_args = ["-crf", str(settings.quality), "-preset", "medium"]
+        quality_args = ["-crf:v:0", str(settings.quality), "-preset:v:0", "medium"]
 
     audio_args = build_audio_args(input_file, settings)
     cmd = [

@@ -39,8 +39,8 @@ When the source path is already inside `/storage/Media` (e.g. user watched a rel
      - **Default Mode:** If already in target codec with modest bitrate (< 3500 kbps) and force is not set, skip re-encoding (`[ALREADY COMPRESSED]`).
      - If video is older codec (e.g. h264, mpeg2, vc1), always re-encode to the modern target codec.
    - **Muxpress CLI execution:**
-     Execute compression using the built-in Muxpress command:
-     `muxpress "<input_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" --quality "${OPERATE_QUALITY:-28}" --audio-codec "${OPERATE_AUDIO_CODEC:-opus}"`
+     Execute compression using the built-in Muxpress command (omit `--quality` unless `OPERATE_QUALITY` is set so `av1_vaapi` uses `85` instead of `28`):
+     `muxpress "<input_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" ${OPERATE_QUALITY:+--quality "$OPERATE_QUALITY"} --audio-codec "${OPERATE_AUDIO_CODEC:-opus}"`
 3. **Atomic Commit & Rollback:**
    - If compressed file is smaller: replace original `.mkv` (`os.replace`) and remove external companion files (now embedded in the container).
    - If compressed file is larger: delete temp file, rollback to original `.mkv`.
@@ -105,8 +105,8 @@ The Muxpress module is available at `/recipe/muxpress` and via `/usr/local/bin/m
 # Example 1: Mux external tracks into container without re-encoding (Lossless)
 muxpress /storage/Downloads/SomeSeries --output-dir /storage/Media/TV/SomeSeries/Season\ 01 --merge-only
 
-# Example 2: Hardware AV1 compression on AMD Radeon (VA-API)
-muxpress /storage/Media/TV/SomeSeries/Season\ 01 --compress-only --backend vaapi --codec av1 --quality 28
+# Example 2: Hardware AV1 compression on AMD Radeon (VA-API: quality 85 on 0-255 scale)
+muxpress /storage/Media/TV/SomeSeries/Season\ 01 --compress-only --backend vaapi --codec av1 --quality 85 --audio-codec opus
 
 # Example 3: Hardware HEVC compression on NVIDIA (NVENC)
 muxpress /storage/Media/TV/SomeSeries/Season\ 01 --compress-only --backend nvenc --codec hevc --quality 28

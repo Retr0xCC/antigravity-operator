@@ -212,11 +212,47 @@ class TestHostCompatibility(unittest.TestCase):
             self.assertEqual(media_file.read_bytes(), original_bytes)
             self.assertEqual(media_file.stat().st_ino, orig_ino)
             self.assertFalse(media_file.with_suffix(".transcoding.tmp.mkv").exists())
-            # Verify av1_vaapi uses -rc_mode CQP -global_quality 85 by default
-            self.assertIn("-rc_mode", captured_cmds[0])
-            self.assertIn("-global_quality", captured_cmds[0])
-            gq_idx = captured_cmds[0].index("-global_quality")
+            # Verify av1_vaapi uses -rc_mode CQP -global_quality 85, -hide_banner,
+            # pad+format=nv12|p010,hwupload, and does NOT force global -hwaccel_output_format vaapi.
+            self.assertIn("-hide_banner", captured_cmds[0])
+            self.assertIn("-vaapi_device", captured_cmds[0])
+            self.assertNotIn("-hwaccel_output_format", captured_cmds[0])
+            self.assertIn("-filter:v:0", captured_cmds[0])
+            vf_idx = captured_cmds[0].index("-filter:v:0")
+            self.assertIn("pad=ceil(iw/16)*16:ceil(ih/2)*2", captured_cmds[0][vf_idx + 1])
+            self.assertIn("format=nv12|p010,hwupload", captured_cmds[0][vf_idx + 1])
+            self.assertIn("-rc_mode:v:0", captured_cmds[0])
+            self.assertIn("-global_quality:v:0", captured_cmds[0])
+            gq_idx = captured_cmds[0].index("-global_quality:v:0")
             self.assertEqual(captured_cmds[0][gq_idx + 1], "85")
+            self.assertIn("-vbr", captured_cmds[0])
+
+    def test_transcode_error_reports_stderr_tail_instead_of_banner(self):
+        """FFmpeg failure must report the tail error message rather than a truncated banner."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "ep.mkv"
+            dst = Path(tmpdir) / "ep.mkv"
+            src.write_bytes(b"DATA" * 20)
+            logs = []
+
+            long_banner = "ffmpeg version n9.1 " + ("--enable-foo " * 30)
+            actual_err = "\n[av1_vaapi @ 0x1] Actual failure reason here"
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(
+                    cmd, 1, b"", (long_banner + actual_err).encode("utf-8")
+                )
+
+            with patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok = execute_action(
+                    {"type": "transcode", "src": str(src), "dst": str(dst)},
+                    progress_cb=logs.append,
+                )
+
+            self.assertFalse(ok)
+            err_lines = [line for line in logs if "[ERROR]" in line]
+            self.assertEqual(len(err_lines), 1)
+            self.assertIn("Actual failure reason here", err_lines[0])
 
     def test_transcode_hardlink_rollback_and_commit(self):
         """Hardlinked transcode preserves hardlink on rollback and breaks inode on commit."""

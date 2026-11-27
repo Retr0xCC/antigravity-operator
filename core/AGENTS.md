@@ -78,6 +78,7 @@ Use the pre-installed tools inside the sandbox:
   Use `type: "remux"`. Combines video + companion audio tracks (`.mka`, `.ac3`) + external subtitles (`.ass`, `.srt`) + fonts (`.ttf`, `.otf`) into a single container without re-encoding (stream copy `-c copy`).
 - **`compress` mode**:
   Use `type: "transcode"`. Applies host hardware acceleration (AV1 / HEVC) based on `host_profile.json`.
+  - Always include `"backend"`, `"encoder"`, `"device"` (if non-null), `"quality"`, and `"audio_codec"` (plus `"audio_bitrate"` / `"audio_channels"` if non-null) in every `"transcode"` action.
   - Use the `quality` value from `host_profile.json`. Note: for `av1_vaapi`, `-global_quality` uses the 0–255 AV1 quantizer scale (default `85`), NOT the 0–51/0–63 scale (`28` is near-lossless and inflates file sizes).
   - If `audio_codec` in `host_profile.json` is `"opus"` or `"aac"`, include `"audio_codec"` (and `"audio_bitrate"` / `"audio_channels"` when non-null) in each `"transcode"` action.
   - If video is already encoded in the target codec and bitrate is below `max_bitrate` (and `force_reencode` is false):
@@ -125,3 +126,13 @@ A Markdown summary detailing:
 
 ### 3. `/media/output/apply.sh` (Shell Script Fallback)
 A standalone bash script starting with `#!/usr/bin/env bash` and `set -euo pipefail` with fully quoted paths, allowing direct host terminal execution if desired.
+
+When generating `apply.sh` for `transcode` (`compress` / `full`) actions, you **MUST** follow these FFmpeg rules to avoid hardware crashes and stream errors:
+1. **VA-API Video Pipeline (NEVER use `-hwaccel vaapi -hwaccel_output_format vaapi` globally):**
+   - Global `-hwaccel vaapi -hwaccel_output_format vaapi` breaks embedded PNG/MJPEG cover art streams (`v:1`/`v:2`) and 10-bit software/hardware filter chains.
+   - Always pass `-vaapi_device "$DEVICE"` before `-i "$src"`, map streams cleanly with `-map 0:v -map 0:a? -map 0:s? -map 0:t? -c copy`, and apply `-c:v:0 "$ENCODER" -filter:v:0 "pad=ceil(iw/16)*16:ceil(ih/2)*2,format=nv12|p010,hwupload" -rc_mode:v:0 CQP -global_quality:v:0 "$QUALITY"` (MUST include `:v:0` on `-global_quality:v:0` and `-rc_mode:v:0` — bare `-global_quality` leaks to `libopus` and fails with `Quality-based encoding not supported`!). The `pad` filter ensures non-aligned widths (e.g. `1916x1080`) work cleanly on `av1_vaapi`.
+2. **Opus Per-Stream Audio Encoding:**
+   - Probe audio streams with `ffprobe` and configure each stream `a:i` individually: skip streams already in `opus`, set explicit bitrates (`64k` for mono, `128k` for stereo, `224k` for 5.1, `256k` for 7.1) and `-vbr:a:i on`, and normalize `5.1(side)` / `7.1(wide)` layouts (`-filter:a:i "aformat=channel_layouts=5.1"` or `7.1`) so `libopus` does not fail with `Invalid channel layout 5.1(side)`.
+3. **Batch Resilience:**
+   - Never let one failed episode abort the entire batch under `set -euo pipefail`: catch per-file failures, clean up temporary files, count failures, and exit non-zero only at the end if any file failed.
+   - Skip corrupt/truncated files (missing or zero `duration`) with a warning rather than overwriting them.

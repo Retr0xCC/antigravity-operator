@@ -89,6 +89,12 @@ def get_audio_streams(filepath: Path, probe_data: dict | None = None) -> list[di
     return [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
 
 
+def get_subtitle_streams(filepath: Path, probe_data: dict | None = None) -> list[dict]:
+    """Return list of subtitle stream dicts from ffprobe metadata."""
+    data = probe_data if probe_data is not None else probe_file(filepath)
+    return [s for s in data.get("streams", []) if s.get("codec_type") == "subtitle"]
+
+
 _COMPACT_LOSSY_CODECS = ("opus", "aac", "mp3", "vorbis")
 _DEFAULT_AUDIO_BITRATES_BPS = {
     "opus": {1: 64_000, 2: 128_000, 6: 224_000, 8: 256_000},

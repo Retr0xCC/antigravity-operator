@@ -41,6 +41,8 @@ When the source path is already inside `/storage/Media` (e.g. user watched a rel
    - **Muxpress CLI execution:**
      Execute compression using the built-in Muxpress command (omit `--quality` unless `OPERATE_QUALITY` is set so `av1_vaapi` uses `85` instead of `28`):
      `muxpress "<input_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" ${OPERATE_QUALITY:+--quality "$OPERATE_QUALITY"} --audio-codec "${OPERATE_AUDIO_CODEC:-opus}"`
+   - **Subtitle Compatibility (`.mp4` / `.mov` -> `.mkv`):**
+     Matroska does not support `mov_text` (`tx3g`), `ttml`, or `eia_608`/`cea_608` subtitles (`Subtitle codec mov_text is not supported`). Always convert incompatible subtitle streams to `srt` (`-c:s:i srt`) while keeping `-c:s copy` for native MKV subtitle formats (`ass`, `srt`, `pgs`, `vobsub`).
 3. **Atomic Commit & Rollback:**
    - If compressed file is smaller: replace original `.mkv` (`os.replace`) and remove external companion files (now embedded in the container).
    - If compressed file is larger: delete temp file, rollback to original `.mkv`.

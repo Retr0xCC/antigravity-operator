@@ -133,6 +133,9 @@ When generating `apply.sh` for `transcode` (`compress` / `full`) actions, you **
    - Always pass `-vaapi_device "$DEVICE"` before `-i "$src"`, map streams cleanly with `-map 0:v -map 0:a? -map 0:s? -map 0:t? -c copy`, and apply `-c:v:0 "$ENCODER" -filter:v:0 "pad=ceil(iw/16)*16:ceil(ih/2)*2,format=nv12|p010,hwupload" -rc_mode:v:0 CQP -global_quality:v:0 "$QUALITY"` (MUST include `:v:0` on `-global_quality:v:0` and `-rc_mode:v:0` — bare `-global_quality` leaks to `libopus` and fails with `Quality-based encoding not supported`!). The `pad` filter ensures non-aligned widths (e.g. `1916x1080`) work cleanly on `av1_vaapi`.
 2. **Opus Per-Stream Audio Encoding:**
    - Probe audio streams with `ffprobe` and configure each stream `a:i` individually: skip streams already in `opus`, set explicit bitrates (`64k` for mono, `128k` for stereo, `224k` for 5.1, `256k` for 7.1) and `-vbr:a:i on`, and normalize `5.1(side)` / `7.1(wide)` layouts (`-filter:a:i "aformat=channel_layouts=5.1"` or `7.1`) so `libopus` does not fail with `Invalid channel layout 5.1(side)`.
-3. **Batch Resilience:**
+3. **Matroska Subtitle Compatibility (NEVER blind-copy `mov_text` into `.mkv`):**
+   - MP4/MOV files often contain `mov_text` (`tx3g`), `ttml`, or `eia_608`/`cea_608` subtitles, which Matroska rejects (`Subtitle codec mov_text (94213) is not supported`).
+   - Always probe subtitle streams (`ffprobe -v error -select_streams s -show_entries stream=index,codec_name -of default=noprint_wrappers=1 "$src"`) and convert incompatible subtitle streams to `srt` (`-c:s:j srt`) while stream-copying Matroska-native formats (`ass`, `ssa`, `srt`, `webvtt`, `dvd_subtitle`, `hdmv_pgs_subtitle`).
+4. **Batch Resilience:**
    - Never let one failed episode abort the entire batch under `set -euo pipefail`: catch per-file failures, clean up temporary files, count failures, and exit non-zero only at the end if any file failed.
    - Skip corrupt/truncated files (missing or zero `duration`) with a warning rather than overwriting them.

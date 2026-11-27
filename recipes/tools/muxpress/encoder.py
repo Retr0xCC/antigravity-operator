@@ -18,6 +18,7 @@ from .cleanup import TempFileGuard
 from .models import EncoderSettings
 from .probe import (
     get_audio_streams,
+    get_subtitle_streams,
     get_video_codec,
     has_compressible_audio,
     is_already_encoded,
@@ -30,6 +31,15 @@ from .probe import (
 _AUDIO_ENCODERS = {"opus": "libopus", "aac": "aac"}
 _OPUS_DEFAULT_BITRATES = {1: "64k", 2: "128k", 6: "224k", 8: "256k"}
 _AAC_DEFAULT_BITRATES = {1: "96k", 2: "160k", 6: "320k", 8: "384k"}
+_MATROSKA_INCOMPATIBLE_SUBTITLES = frozenset({
+    "mov_text",
+    "tx3g",
+    "ttml",
+    "eia_608",
+    "cea_608",
+    "eia_708",
+    "cea_708",
+})
 
 
 def _default_audio_bitrate(audio_codec: str, channels: int) -> str:
@@ -112,6 +122,20 @@ def build_audio_args(
     return args
 
 
+def build_subtitle_args(
+    input_file: Path,
+    probe_data: dict | None = None,
+) -> list[str]:
+    """Build per-stream FFmpeg subtitle arguments, converting Matroska-incompatible codecs to srt."""
+    args: list[str] = ["-c:s", "copy"]
+    for idx, stream in enumerate(get_subtitle_streams(input_file, probe_data=probe_data)):
+        codec = str(stream.get("codec_name") or "").lower()
+        tag = str(stream.get("codec_tag_string") or "").lower()
+        if codec in _MATROSKA_INCOMPATIBLE_SUBTITLES or tag in _MATROSKA_INCOMPATIBLE_SUBTITLES:
+            args.extend([f"-c:s:{idx}", "srt"])
+    return args
+
+
 def get_default_render_device() -> str:
     """Find the default DRI render node."""
     env_dev = os.environ.get("OPERATE_DRI_DEVICE")
@@ -124,6 +148,34 @@ def get_default_render_device() -> str:
         if render_nodes:
             return str(render_nodes[0])
     return "/dev/dri/renderD128"
+
+
+def _build_base_ffmpeg_cmd(
+    input_file: Path,
+    settings: EncoderSettings,
+    pre_input_args: list[str] | None = None,
+) -> list[str]:
+    """Build common FFmpeg prefix with stream maps, audio args, and Matroska subtitle args."""
+    audio_args = build_audio_args(input_file, settings)
+    subtitle_args = build_subtitle_args(input_file)
+    return [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-stats",
+        *(pre_input_args or []),
+        "-i", str(input_file),
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-map", "0:t?",
+        "-c:v", "copy",
+        "-c:t", "copy",
+        *subtitle_args,
+        *audio_args,
+    ]
 
 
 def build_vaapi_command(
@@ -145,31 +197,14 @@ def build_vaapi_command(
     else:
         enc_name = "h264_vaapi"
 
-    audio_args = build_audio_args(input_file, settings)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-stats",
-        "-vaapi_device", device,
-        "-i", str(input_file),
-        "-map", "0:v",
-        "-map", "0:a?",
-        "-map", "0:s?",
-        "-map", "0:t?",
-        "-c:v", "copy",
-        "-c:s", "copy",
-        "-c:t", "copy",
-        *audio_args,
+    cmd = _build_base_ffmpeg_cmd(input_file, settings, ["-vaapi_device", device])
+    cmd.extend([
         "-c:v:0", enc_name,
         "-filter:v:0", "pad=ceil(iw/16)*16:ceil(ih/2)*2,format=nv12|p010,hwupload",
         "-rc_mode:v:0", "CQP",
         "-global_quality:v:0", str(settings.quality),
-    ]
-
-    cmd.append(str(temp_output))
+        str(temp_output),
+    ])
     return cmd
 
 
@@ -182,31 +217,15 @@ def build_nvenc_command(
     codec = settings.codec.lower()
     enc_name = "av1_nvenc" if codec == "av1" else "hevc_nvenc"
 
-    audio_args = build_audio_args(input_file, settings)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-stats",
-        "-hwaccel", "cuda",
-        "-i", str(input_file),
-        "-map", "0:v",
-        "-map", "0:a?",
-        "-map", "0:s?",
-        "-map", "0:t?",
-        "-c:v", "copy",
-        "-c:s", "copy",
-        "-c:t", "copy",
-        *audio_args,
+    cmd = _build_base_ffmpeg_cmd(input_file, settings, ["-hwaccel", "cuda"])
+    cmd.extend([
         "-c:v:0", enc_name,
         "-profile:v:0", "main10",
         "-pix_fmt:v:0", "p010le",
         "-preset:v:0", settings.preset,
         "-rc:v:0", "constqp",
         "-qp:v:0", str(settings.quality),
-    ]
+    ])
 
     if settings.gpu is not None and str(settings.gpu) != "0":
         cmd.extend(["-gpu", str(settings.gpu)])
@@ -233,26 +252,8 @@ def build_software_command(
         enc_name = "libx264"
         quality_args = ["-crf:v:0", str(settings.quality), "-preset:v:0", "medium"]
 
-    audio_args = build_audio_args(input_file, settings)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-stats",
-        "-i", str(input_file),
-        "-map", "0:v",
-        "-map", "0:a?",
-        "-map", "0:s?",
-        "-map", "0:t?",
-        "-c:v", "copy",
-        "-c:s", "copy",
-        "-c:t", "copy",
-        *audio_args,
-        "-c:v:0", enc_name,
-    ] + quality_args + [str(temp_output)]
-
+    cmd = _build_base_ffmpeg_cmd(input_file, settings)
+    cmd.extend(["-c:v:0", enc_name, *quality_args, str(temp_output)])
     return cmd
 
 
@@ -262,25 +263,9 @@ def build_video_copy_command(
     settings: EncoderSettings,
 ) -> list[str]:
     """Build FFmpeg command that copies video and compresses audio only."""
-    audio_args = build_audio_args(input_file, settings)
-    return [
-        "ffmpeg",
-        "-y",
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel", "warning",
-        "-stats",
-        "-i", str(input_file),
-        "-map", "0:v",
-        "-map", "0:a?",
-        "-map", "0:s?",
-        "-map", "0:t?",
-        "-c:v", "copy",
-        "-c:s", "copy",
-        "-c:t", "copy",
-        *audio_args,
-        str(temp_output),
-    ]
+    cmd = _build_base_ffmpeg_cmd(input_file, settings)
+    cmd.append(str(temp_output))
+    return cmd
 
 
 def build_encode_command(

@@ -122,16 +122,28 @@ def _extract_stream_bps(stream: dict[str, Any]) -> int | None:
     return None
 
 
-def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
-    """Inspect audio streams in src via ffprobe; returns empty list on fallback."""
+_MATROSKA_CONTAINERS = frozenset({".mkv", ".mka"})
+_MATROSKA_INCOMPATIBLE_SUBTITLE_CODECS = frozenset({
+    "mov_text",
+    "tx3g",
+    "ttml",
+    "eia_608",
+    "cea_608",
+    "eia_708",
+    "cea_708",
+})
+
+
+def _probe_streams(src: Path, stream_type: str, entries: str) -> list[dict[str, Any]]:
+    """Inspect streams of a given type in src via ffprobe; returns empty list on fallback."""
     ffprobe = shutil.which("ffprobe")
     if not ffprobe or not src.is_file():
         return []
     cmd = [
         ffprobe,
         "-v", "error",
-        "-select_streams", "a",
-        "-show_entries", "stream=index,codec_name,channels,channel_layout,bit_rate:stream_tags",
+        "-select_streams", stream_type,
+        "-show_entries", entries,
         "-of", "json",
         str(src),
     ]
@@ -142,6 +154,34 @@ def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
         return json.loads(res.stdout).get("streams", [])
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError):
         return []
+
+
+def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
+    """Inspect audio streams in src via ffprobe; returns empty list on fallback."""
+    return _probe_streams(
+        src,
+        "a",
+        "stream=index,codec_name,channels,channel_layout,bit_rate:stream_tags",
+    )
+
+
+def _probe_subtitle_streams(src: Path) -> list[dict[str, Any]]:
+    """Inspect subtitle streams in src via ffprobe; returns empty list on fallback."""
+    return _probe_streams(src, "s", "stream=index,codec_name,codec_tag_string")
+
+
+def _build_subtitle_ffmpeg_args(src: Path, dst: Path | None = None) -> list[str]:
+    """Build per-stream FFmpeg subtitle codec args, converting Matroska-incompatible codecs to srt."""
+    args: list[str] = ["-c:s", "copy"]
+    if dst is not None and dst.suffix.lower() not in _MATROSKA_CONTAINERS:
+        return args
+
+    for idx, stream in enumerate(_probe_subtitle_streams(src)):
+        codec = str(stream.get("codec_name") or "").lower()
+        tag = str(stream.get("codec_tag_string") or "").lower()
+        if codec in _MATROSKA_INCOMPATIBLE_SUBTITLE_CODECS or tag in _MATROSKA_INCOMPATIBLE_SUBTITLE_CODECS:
+            args.extend([f"-c:s:{idx}", "srt"])
+    return args
 
 
 def _build_audio_ffmpeg_args(
@@ -336,7 +376,13 @@ def execute_action(
                     cmd.append(str(sub))
         else:
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
-            cmd = [ffmpeg, "-y", "-i", str(src), "-c", "copy", str(tmp_dst)]
+            subtitle_args = _build_subtitle_ffmpeg_args(src, dst)
+            cmd = [
+                ffmpeg, "-y", "-i", str(src),
+                "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?",
+                "-c:v", "copy", "-c:a", "copy", *subtitle_args, "-c:t", "copy",
+                str(tmp_dst),
+            ]
 
         try:
             res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=False)
@@ -387,9 +433,10 @@ def execute_action(
             audio_channels=audio_channels,
             force_reencode=force_reencode,
         )
+        subtitle_args = _build_subtitle_ffmpeg_args(src, dst)
         cmd: list[str] = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "warning"]
         common_maps = ["-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c:v", "copy"]
-        common_tail = [*audio_args, "-c:s", "copy", "-c:t", "copy", str(tmp_dst)]
+        common_tail = [*audio_args, *subtitle_args, "-c:t", "copy", str(tmp_dst)]
 
         if video_copy:
             cmd.extend(["-i", str(src), *common_maps, *common_tail])

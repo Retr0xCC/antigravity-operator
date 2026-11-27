@@ -552,6 +552,98 @@ class TestHostCompatibility(unittest.TestCase):
             self.assertEqual(run_cmd[run_cmd.index("-b:a:0") + 1], "128k")
             self.assertEqual(run_cmd[run_cmd.index("-ac:a:0") + 1], "2")
 
+    def test_transcode_and_remux_convert_mov_text_subtitles_to_srt_for_mkv(self):
+        """MP4 mov_text subtitles must convert to srt when targeting Matroska (.mkv), while ass stays copied."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "Hannibal S02E03.mp4"
+            dst = root / "Hannibal S02E03.mkv"
+            src.write_bytes(b"MP4_ORIG_" * 100)
+
+            sub_streams = [
+                {"index": 5, "codec_name": "mov_text", "codec_tag_string": "tx3g"},
+                {"index": 6, "codec_name": "ass", "codec_tag_string": ""},
+                {"index": 7, "codec_name": "eia_608", "codec_tag_string": ""},
+            ]
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"MKV")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan._probe_audio_streams", return_value=[]), \
+                 patch("core.plan._probe_subtitle_streams", return_value=sub_streams), \
+                 patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok_transcode = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                })
+
+            self.assertTrue(ok_transcode)
+            t_cmd = captured_cmds[0]
+            self.assertEqual(t_cmd[t_cmd.index("-c:s") + 1], "copy")
+            self.assertEqual(t_cmd[t_cmd.index("-c:s:0") + 1], "srt")
+            self.assertNotIn("-c:s:1", t_cmd)
+            self.assertEqual(t_cmd[t_cmd.index("-c:s:2") + 1], "srt")
+
+            # Also check ffmpeg fallback inside remux action when mkvmerge is unavailable
+            captured_cmds.clear()
+            orig_which = shutil.which
+
+            def fake_which(name):
+                if name == "mkvmerge":
+                    return None
+                if name == "ffmpeg":
+                    return "/usr/bin/ffmpeg"
+                return orig_which(name)
+
+            with patch("core.plan.shutil.which", side_effect=fake_which), \
+                 patch("core.plan._probe_subtitle_streams", return_value=sub_streams), \
+                 patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok_remux = execute_action({
+                    "type": "remux",
+                    "src": str(src),
+                    "dst": str(dst),
+                })
+
+            self.assertTrue(ok_remux)
+            r_cmd = captured_cmds[0]
+            self.assertEqual(r_cmd[r_cmd.index("-c:s:0") + 1], "srt")
+            self.assertNotIn("-c:s:1", r_cmd)
+            self.assertEqual(r_cmd[r_cmd.index("-c:s:2") + 1], "srt")
+
+    def test_muxpress_converts_mov_text_subtitles_to_srt(self):
+        """Verify muxpress converts mov_text/tx3g subtitles to srt across all encoder backends."""
+        from recipes.tools.muxpress.encoder import build_encode_command, build_subtitle_args
+        from recipes.tools.muxpress.models import EncoderSettings
+
+        src = Path("/tmp/ep.mp4")
+        tmp = Path("/tmp/ep.temp.mkv")
+        sub_streams = [
+            {"codec_type": "subtitle", "codec_name": "mov_text", "codec_tag_string": "tx3g"},
+            {"codec_type": "subtitle", "codec_name": "srt", "codec_tag_string": ""},
+        ]
+
+        sub_args = build_subtitle_args(src, probe_data={"streams": sub_streams})
+        self.assertEqual(sub_args, ["-c:s", "copy", "-c:s:0", "srt"])
+
+        with patch("recipes.tools.muxpress.encoder.get_audio_streams", return_value=[]), \
+             patch("recipes.tools.muxpress.encoder.get_subtitle_streams", return_value=sub_streams):
+            for backend, video_copy in [("vaapi", False), ("nvenc", False), ("software", False), ("vaapi", True)]:
+                cmd = build_encode_command(
+                    src,
+                    tmp,
+                    EncoderSettings(backend=backend, codec="av1", audio_codec="opus"),
+                    video_copy=video_copy,
+                )
+                self.assertEqual(cmd[cmd.index("-c:s") + 1], "copy")
+                self.assertEqual(cmd[cmd.index("-c:s:0") + 1], "srt")
+                self.assertNotIn("-c:s:1", cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

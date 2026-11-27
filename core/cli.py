@@ -82,6 +82,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         quality=args.quality,
         max_bitrate=args.max_bitrate,
         force_reencode=args.force_reencode,
+        audio_codec=args.audio_codec,
+        audio_bitrate=args.audio_bitrate,
+        audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
     )
@@ -105,7 +108,13 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 1
 
     try:
-        ok = execute_plan(plan_file, dry_run=args.dry_run)
+        ok = execute_plan(
+            plan_file,
+            dry_run=args.dry_run,
+            audio_codec=getattr(args, "audio_codec", None),
+            audio_bitrate=getattr(args, "audio_bitrate", None),
+            audio_channels=getattr(args, "audio_channels", None),
+        )
         if ok:
             print("\n[✓] Plan execution completed successfully!")
             return 0
@@ -131,6 +140,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         quality=args.quality,
         max_bitrate=args.max_bitrate,
         force_reencode=args.force_reencode,
+        audio_codec=args.audio_codec,
+        audio_bitrate=args.audio_bitrate,
+        audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
     )
@@ -154,7 +166,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"Skipped execution. You can apply it later with: bin/operate apply {plan_file}")
         return 0
 
-    return cmd_apply(argparse.Namespace(plan_file=str(plan_file), dry_run=args.dry_run))
+    return cmd_apply(
+        argparse.Namespace(
+            plan_file=str(plan_file),
+            dry_run=args.dry_run,
+            audio_codec=None,
+            audio_bitrate=None,
+            audio_channels=None,
+        )
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -167,6 +187,25 @@ def main(argv: list[str] | None = None) -> int:
     # Subcommand: doctor
     subparsers.add_parser("doctor", help="Check host readiness (GPU, SBX/Docker, media tools)")
 
+    def add_audio_args(p: argparse.ArgumentParser, *, default_codec: str | None):
+        p.add_argument(
+            "--audio-codec",
+            choices=["copy", "opus", "aac"],
+            default=default_codec,
+            help="Audio compression codec for compress/full modes: 'copy' (keep original), 'opus' (best compression), 'aac' (max browser compatibility)",
+        )
+        p.add_argument(
+            "--audio-bitrate",
+            default=None,
+            help="Target audio bitrate (e.g. 128k, 192k). Default: auto-selected per channel count",
+        )
+        p.add_argument(
+            "--audio-channels",
+            type=int,
+            default=None,
+            help="Optional target audio channel count (e.g. 2 to downmix surround to stereo). Default: preserve original",
+        )
+
     # Common arguments helper
     def add_planning_args(p: argparse.ArgumentParser):
         p.add_argument("source", help="Path to input media directory (mounted read-only)")
@@ -176,6 +215,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--quality", "-q", type=int, default=None, help="Transcode target quality (global_quality/QP/CRF; default: 85 for av1_vaapi, 28 otherwise)")
         p.add_argument("--max-bitrate", type=int, help="Maximum video bitrate threshold in kbps")
         p.add_argument("--force-reencode", action="store_true", help="Force re-encoding even if codec matches")
+        add_audio_args(p, default_codec="copy")
         p.add_argument("--image", help="Docker image for sandbox planner (default: auto-detected)")
         p.add_argument("--headless", action="store_true", help="Run planning non-interactively and exit automatically")
         p.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
@@ -188,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     p_apply = subparsers.add_parser("apply", help="Execute an existing plan.json on the host")
     p_apply.add_argument("plan_file", help="Path to plan.json")
     p_apply.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
+    add_audio_args(p_apply, default_codec=None)
 
     # Subcommand: run
     p_run = subparsers.add_parser("run", help="Generate plan in sandbox, review summary, and apply on host")

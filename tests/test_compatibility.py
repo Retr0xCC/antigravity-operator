@@ -327,6 +327,191 @@ class TestHostCompatibility(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(f.read_bytes(), b"KEEP_ME")
 
+    def test_host_profile_audio_options(self):
+        """Verify audio_codec, audio_bitrate normalization, and audio_channels in host_profile."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "Show"
+            src.mkdir()
+            profile = build_host_profile(
+                source_dir=src,
+                mode="compress",
+                audio_codec="opus",
+                audio_bitrate="128",
+                audio_channels=2,
+            )
+            self.assertEqual(profile["audio_codec"], "opus")
+            self.assertEqual(profile["audio_bitrate"], "128k")
+            self.assertEqual(profile["audio_channels"], 2)
+
+    def test_plan_validation_audio_fields(self):
+        """Validate optional audio_codec and audio_channels on transcode actions."""
+        valid = {
+            "version": "1.0",
+            "actions": [
+                {
+                    "type": "transcode",
+                    "src": "/a.mkv",
+                    "dst": "/b.mkv",
+                    "audio_codec": "opus",
+                    "audio_channels": 2,
+                }
+            ],
+        }
+        self.assertEqual(validate_plan(valid), [])
+
+        invalid = {
+            "version": "1.0",
+            "actions": [
+                {
+                    "type": "transcode",
+                    "src": "/a.mkv",
+                    "dst": "/b.mkv",
+                    "audio_codec": "invalid_codec",
+                    "audio_channels": 0,
+                }
+            ],
+        }
+        self.assertEqual(len(validate_plan(invalid)), 2)
+
+    def test_transcode_audio_opus_per_stream_and_layout_normalization(self):
+        """Verify per-stream Opus encoding normalizes 5.1(side), copies existing Opus, and sets bitrates."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "ep01.mkv"
+            dst = root / "out.mkv"
+            src.write_bytes(b"ORIG_" * 100)
+
+            probe_streams = [
+                {"index": 1, "codec_name": "ac3", "channels": 6, "channel_layout": "5.1(side)"},
+                {"index": 2, "codec_name": "opus", "channels": 2, "channel_layout": "stereo"},
+                {"index": 3, "codec_name": "dts", "channels": 2, "channel_layout": "stereo"},
+            ]
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"SMALL")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan._probe_audio_streams", return_value=probe_streams), \
+                 patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok = execute_action({
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backend": "vaapi",
+                    "encoder": "av1_vaapi",
+                    "audio_codec": "opus",
+                })
+
+            self.assertTrue(ok)
+            cmd = captured_cmds[0]
+            # Stream 0: AC3 5.1(side) -> libopus 224k + normalized 5.1 layout
+            self.assertIn("-c:a:0", cmd)
+            self.assertEqual(cmd[cmd.index("-c:a:0") + 1], "libopus")
+            self.assertEqual(cmd[cmd.index("-b:a:0") + 1], "224k")
+            self.assertEqual(cmd[cmd.index("-filter:a:0") + 1], "aformat=channel_layouts=5.1")
+            # Stream 1: already opus -> stays copied via baseline -c:a copy
+            self.assertNotIn("-c:a:1", cmd)
+            # Stream 2: DTS 2.0 -> libopus 128k without channel layout filter
+            self.assertEqual(cmd[cmd.index("-c:a:2") + 1], "libopus")
+            self.assertEqual(cmd[cmd.index("-b:a:2") + 1], "128k")
+            self.assertNotIn("-filter:a:2", cmd)
+
+    def test_transcode_audio_only_video_copy_and_downmix_via_apply_override(self):
+        """Verify apply --audio-codec/--audio-channels override and encoder='copy' audio-only transcode."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "movie.mkv"
+            dst = root / "movie_out.mkv"
+            src.write_bytes(b"ORIG_" * 100)
+
+            plan_file = root / "plan.json"
+            plan_file.write_text(json.dumps({
+                "version": "1.0",
+                "actions": [{
+                    "type": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "encoder": "copy",
+                }],
+            }))
+
+            probe_streams = [
+                {"index": 1, "codec_name": "eac3", "channels": 6, "channel_layout": "5.1(side)"},
+            ]
+            captured_cmds = []
+
+            def fake_run(cmd, **kwargs):
+                captured_cmds.append(cmd)
+                Path(cmd[-1]).write_bytes(b"SMALL")
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with patch("core.plan._probe_audio_streams", return_value=probe_streams), \
+                 patch("core.plan.subprocess.run", side_effect=fake_run):
+                ok = execute_plan(
+                    plan_file,
+                    audio_codec="aac",
+                    audio_bitrate="160k",
+                    audio_channels=2,
+                )
+
+            self.assertTrue(ok)
+            cmd = captured_cmds[0]
+            self.assertNotIn("-vaapi_device", cmd)
+            self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+            self.assertEqual(cmd[cmd.index("-c:a:0") + 1], "aac")
+            self.assertEqual(cmd[cmd.index("-b:a:0") + 1], "160k")
+            self.assertEqual(cmd[cmd.index("-ac:a:0") + 1], "2")
+
+    def test_muxpress_audio_compression_command_and_video_copy(self):
+        """Verify muxpress builds Opus/AAC audio args and supports video-copy when video is already target."""
+        from recipes.tools.muxpress.encoder import build_encode_command, compress_video
+        from recipes.tools.muxpress.models import EncoderSettings
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "ep.mkv"
+            tmp = root / "ep.temp.mkv"
+            src.write_bytes(b"VIDEO_" * 100)
+
+            settings = EncoderSettings(
+                backend="vaapi",
+                codec="av1",
+                audio_codec="opus",
+                audio_channels=2,
+            )
+            probe_data = {
+                "streams": [
+                    {"codec_type": "video", "codec_name": "av1"},
+                    {"codec_type": "audio", "codec_name": "dts", "channels": 6, "channel_layout": "5.1(side)"},
+                ]
+            }
+
+            cmd = build_encode_command(src, tmp, settings, video_copy=True)
+            self.assertIn("-c:v", cmd)
+            self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+
+            captured_cmds = []
+
+            def fake_run(run_cmd, **kwargs):
+                captured_cmds.append(run_cmd)
+                Path(run_cmd[-1]).write_bytes(b"OK")
+                return subprocess.CompletedProcess(run_cmd, 0, b"", b"")
+
+            with patch("recipes.tools.muxpress.encoder.probe_file", return_value=probe_data), \
+                 patch("recipes.tools.muxpress.probe.probe_file", return_value=probe_data), \
+                 patch("recipes.tools.muxpress.encoder.subprocess.run", side_effect=fake_run):
+                ok, msg = compress_video(src, settings)
+
+            self.assertTrue(ok, msg)
+            self.assertEqual(len(captured_cmds), 1)
+            run_cmd = captured_cmds[0]
+            self.assertEqual(run_cmd[run_cmd.index("-c:v") + 1], "copy")
+            self.assertEqual(run_cmd[run_cmd.index("-c:a:0") + 1], "libopus")
+            self.assertEqual(run_cmd[run_cmd.index("-b:a:0") + 1], "128k")
+            self.assertEqual(run_cmd[run_cmd.index("-ac:a:0") + 1], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

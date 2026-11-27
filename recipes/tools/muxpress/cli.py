@@ -138,6 +138,24 @@ Examples:
         default=(os.environ.get("OPERATE_FORCE_HEVC") == "1"),
         help="Re-encode video stream even if it is already encoded in the target codec.",
     )
+    encoder_group.add_argument(
+        "--audio-codec",
+        choices=["copy", "opus", "aac"],
+        default=os.environ.get("OPERATE_AUDIO_CODEC", "copy"),
+        help="Target audio codec: 'copy' (keep original), 'opus' (best compression), 'aac' (universal browser support). Default: env OPERATE_AUDIO_CODEC or copy.",
+    )
+    encoder_group.add_argument(
+        "--audio-bitrate",
+        default=os.environ.get("OPERATE_AUDIO_BITRATE", None),
+        help="Target audio bitrate (e.g. 128k, 224k). Default: auto-selected per channel count.",
+    )
+    env_audio_ch = os.environ.get("OPERATE_AUDIO_CHANNELS")
+    encoder_group.add_argument(
+        "--audio-channels",
+        type=int,
+        default=int(env_audio_ch) if (env_audio_ch and env_audio_ch.isdigit()) else None,
+        help="Target audio channels (e.g. 2 to downmix surround to stereo). Default: preserve original.",
+    )
 
     # Safety and Source management
     parser.add_argument(
@@ -197,6 +215,9 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         gpu=args.gpu,
         force_reencode=args.force_reencode,
+        audio_codec=args.audio_codec,
+        audio_bitrate=args.audio_bitrate,
+        audio_channels=args.audio_channels,
     )
 
     config = PipelineConfig(

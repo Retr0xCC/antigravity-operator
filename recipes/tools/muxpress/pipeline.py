@@ -130,7 +130,7 @@ def run_single_file_pipeline(config: PipelineConfig, video_file: Path) -> int:
         if not config.merge_only:
             backend_tag = config.encoder.backend.upper()
             codec_tag = config.encoder.codec.upper()
-            if source_already_encoded and not config.encoder.force_reencode:
+            if source_already_encoded and not config.encoder.force_reencode and config.encoder.audio_codec == "copy":
                 print(f"⚡ [{backend_tag}] Skipping compression for {target_to_compress.name}: Source is already encoded in {codec_tag}")
                 return 0
 
@@ -157,7 +157,7 @@ def run_single_file_pipeline(config: PipelineConfig, video_file: Path) -> int:
         # Full cycle: proceed directly to compression unless already in target codec
         backend_tag = config.encoder.backend.upper()
         codec_tag = config.encoder.codec.upper()
-        if source_already_encoded and not config.encoder.force_reencode:
+        if source_already_encoded and not config.encoder.force_reencode and config.encoder.audio_codec == "copy":
             print(f"⚡ [{backend_tag}] Skipping compression for {video_file.name}: Source is already encoded in {codec_tag}")
             return 0
 
@@ -176,8 +176,9 @@ def run_compress_only(config: PipelineConfig, target_dir: Path) -> int:
     """Run compression only on existing MKV files."""
     backend_tag = config.encoder.backend.upper()
     codec_tag = config.encoder.codec.upper()
+    audio_tag = f", Audio={config.encoder.audio_codec.upper()}" if config.encoder.audio_codec != "copy" else ""
     print(f">>> Scanning MKV files for {backend_tag} {codec_tag} compression in: {target_dir}")
-    print(f">>> Settings: Backend={backend_tag}, Codec={codec_tag}, Quality={config.encoder.quality}, Preset={config.encoder.preset}")
+    print(f">>> Settings: Backend={backend_tag}, Codec={codec_tag}, Quality={config.encoder.quality}, Preset={config.encoder.preset}{audio_tag}")
     print("-" * 60)
 
     mkv_files = [
@@ -313,7 +314,7 @@ def run_batch_merge_pipeline(config: PipelineConfig, target_dir: Path) -> int:
         if not config.merge_only:
             backend_tag = config.encoder.backend.upper()
             codec_tag = config.encoder.codec.upper()
-            if source_already_encoded and not config.encoder.force_reencode:
+            if source_already_encoded and not config.encoder.force_reencode and config.encoder.audio_codec == "copy":
                 print(f"⚡ [{backend_tag}] Skipping compression for {plan.output_path.name}: Source is already encoded in {codec_tag}")
             else:
                 print(f"⚡ [{backend_tag}] Starting {codec_tag} compression for {plan.output_path.name}...")

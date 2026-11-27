@@ -70,8 +70,15 @@ class EncoderSettings:
     qp: int | None = None
     gpu: int = 0
     force_hevc: bool = False
+    audio_codec: str = "copy"  # "copy", "opus", "aac"
+    audio_bitrate: str | None = None  # e.g. "128k" (None = auto per channel count)
+    audio_channels: int | None = None  # e.g. 2 to downmix surround to stereo
 
     def __post_init__(self):
+        self.audio_codec = (self.audio_codec or "copy").lower()
+        if self.audio_bitrate is not None:
+            br = str(self.audio_bitrate).strip()
+            self.audio_bitrate = f"{br}k" if br.isdigit() else (br or None)
         default_q = 85 if (self.backend == "vaapi" and self.codec.lower() == "av1") else 28
         # Sync backward-compatible fields
         if self.quality is None and self.qp is None:

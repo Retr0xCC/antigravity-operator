@@ -56,6 +56,16 @@ def default_quality_for_encoder(encoder: str) -> int:
     return 85 if encoder == "av1_vaapi" else 28
 
 
+def normalize_audio_bitrate(bitrate: str | int | None) -> str | None:
+    """Normalize audio bitrate into FFmpeg notation (e.g. 128 -> '128k')."""
+    if bitrate is None:
+        return None
+    val = str(bitrate).strip()
+    if not val:
+        return None
+    return f"{val}k" if val.isdigit() else val
+
+
 def build_host_profile(
     source_dir: Path,
     dest_dir: Path | None = None,
@@ -63,6 +73,9 @@ def build_host_profile(
     quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
+    audio_codec: str = "copy",
+    audio_bitrate: str | int | None = None,
+    audio_channels: int | None = None,
 ) -> dict:
     """Build host hardware and storage context for the sandbox agent."""
     gpu = detect_gpu()
@@ -77,6 +90,9 @@ def build_host_profile(
         "quality": effective_quality,
         "max_bitrate": max_bitrate,
         "force_reencode": force_reencode,
+        "audio_codec": (audio_codec or "copy").lower(),
+        "audio_bitrate": normalize_audio_bitrate(audio_bitrate),
+        "audio_channels": audio_channels,
         "gpu": gpu.to_dict(),
     }
 
@@ -145,6 +161,9 @@ def run_sandbox_planner(
     quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
+    audio_codec: str = "copy",
+    audio_bitrate: str | int | None = None,
+    audio_channels: int | None = None,
     headless: bool = False,
     custom_image: str | None = None,
     base_kit_ref: str | None = None,
@@ -180,6 +199,9 @@ def run_sandbox_planner(
         quality=quality,
         max_bitrate=max_bitrate,
         force_reencode=force_reencode,
+        audio_codec=audio_codec,
+        audio_bitrate=audio_bitrate,
+        audio_channels=audio_channels,
     )
     write_host_profile(out, profile)
     write_host_profile(workspace, profile)
@@ -226,6 +248,10 @@ def run_sandbox_planner(
     print(f"  Workspace Dir:      {workspace}")
     print(f"  Plan Output Dir:    {out}")
     print(f"  Operating Mode:     {mode.upper()}")
+    if profile["audio_codec"] != "copy":
+        br_note = profile["audio_bitrate"] or "auto"
+        ch_note = f", ch={profile['audio_channels']}" if profile["audio_channels"] else ""
+        print(f"  Audio Compression:  {profile['audio_codec'].upper()} ({br_note}{ch_note})")
     print(f"  Host GPU:           {profile['gpu']['name']} ({profile['gpu']['backend'].upper()})")
     print(f"  Sandbox Runner:     {'Docker Sandboxes (sbx)' if sbx_bin else 'Docker Engine (fallback)'}")
     print(f"  Base Agent:         {eff_base_agent}")

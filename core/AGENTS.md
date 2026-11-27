@@ -15,6 +15,7 @@ Your mission is to inspect raw media downloads or existing library folders, clas
    - `host_input_path`: The real path on the host system corresponding to `/media/input`.
    - `host_output_path`: The real target directory on the host system (e.g. `/mnt/storage/Media/TV`).
    - `mode`: Target operation mode (`link`, `remux`, `compress`, `full`).
+   - `audio_codec`, `audio_bitrate`, `audio_channels`: Audio compression preferences (`copy`, `opus`, or `aac`).
    - `gpu`: The detected host hardware acceleration profile (`vendor`, `backend`, `codec`, `encoder`, `device`, `quality`, `max_bitrate`, `force_reencode`).
 3. **Host Paths in Output**:
    When mapping paths in your output plan, **always translate `/media/input/...` back to `host_input_path/...`**.
@@ -78,9 +79,12 @@ Use the pre-installed tools inside the sandbox:
 - **`compress` mode**:
   Use `type: "transcode"`. Applies host hardware acceleration (AV1 / HEVC) based on `host_profile.json`.
   - Use the `quality` value from `host_profile.json`. Note: for `av1_vaapi`, `-global_quality` uses the 0–255 AV1 quantizer scale (default `85`), NOT the 0–51/0–63 scale (`28` is near-lossless and inflates file sizes).
-  - If a file is already encoded in the target codec and bitrate is below `max_bitrate`, keep it as `link` unless `force_reencode` is true.
+  - If `audio_codec` in `host_profile.json` is `"opus"` or `"aac"`, include `"audio_codec"` (and `"audio_bitrate"` / `"audio_channels"` when non-null) in each `"transcode"` action.
+  - If video is already encoded in the target codec and bitrate is below `max_bitrate` (and `force_reencode` is false):
+    - When `audio_codec` is `"copy"` (or audio tracks are already compressed in target audio codec): keep it as `link`.
+    - When `audio_codec` is `"opus"` or `"aac"` and source audio tracks are uncompressed/larger (e.g. FLAC, PCM, DTS, TrueHD, AC3, E-AC3): emit `type: "transcode"` with `"encoder": "copy"` and `"audio_codec"` so only audio is compressed without re-encoding video.
 - **`full` mode**:
-  Remux companion tracks and transcode video in a unified action.
+  Remux companion tracks and transcode video (and audio if `audio_codec` != `"copy"`) in a unified action.
 
 ---
 

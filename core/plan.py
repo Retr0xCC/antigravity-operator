@@ -38,9 +38,129 @@ def _is_same_file(src: Path, dst: Path) -> bool:
         return False
 
 
+_SUPPORTED_AUDIO_CODECS = ("copy", "opus", "aac")
+
+_AUDIO_FFMPEG_ENCODERS = {
+    "opus": "libopus",
+    "aac": "aac",
+}
+
+_OPUS_DEFAULT_BITRATES = {1: "64k", 2: "128k", 6: "224k", 8: "256k"}
+_AAC_DEFAULT_BITRATES = {1: "96k", 2: "160k", 6: "320k", 8: "384k"}
+
+
 def _default_quality_for_encoder(encoder: str) -> int:
     """Return default quality parameter for an encoder (85 for av1_vaapi, 28 otherwise)."""
     return 85 if encoder == "av1_vaapi" else 28
+
+
+def _normalize_audio_bitrate(bitrate: str | int | None) -> str | None:
+    """Normalize audio bitrate into FFmpeg notation (e.g. 128 -> '128k')."""
+    if bitrate is None:
+        return None
+    val = str(bitrate).strip()
+    if not val:
+        return None
+    return f"{val}k" if val.isdigit() else val
+
+
+def _default_audio_bitrate(audio_codec: str, channels: int) -> str:
+    """Return transparent target bitrate for audio_codec based on channel count."""
+    table = _OPUS_DEFAULT_BITRATES if audio_codec == "opus" else _AAC_DEFAULT_BITRATES
+    if channels <= 1:
+        return table[1]
+    if channels <= 2:
+        return table[2]
+    if channels <= 6:
+        return table[6]
+    return table[8]
+
+
+def _normalized_opus_layout(channels: int, layout: str) -> str | None:
+    """Return standard channel layout name when source layout needs normalization for libopus.
+
+    libopus rejects surround layouts like '5.1(side)' or '7.1(wide)' under default mapping.
+    """
+    if channels <= 2:
+        return None
+    standard_by_channels = {3: "3.0", 4: "4.0", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}
+    target_layout = standard_by_channels.get(channels)
+    if not target_layout:
+        return None
+    if not layout or "side" in layout or "wide" in layout or layout != target_layout:
+        return target_layout
+    return None
+
+
+def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
+    """Inspect audio streams in src via ffprobe; returns empty list on fallback."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not src.is_file():
+        return []
+    cmd = [
+        ffprobe,
+        "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=index,codec_name,channels,channel_layout",
+        "-of", "json",
+        str(src),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            return []
+        return json.loads(res.stdout).get("streams", [])
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError):
+        return []
+
+
+def _build_audio_ffmpeg_args(
+    src: Path,
+    audio_codec: str,
+    audio_bitrate: str | int | None = None,
+    audio_channels: int | None = None,
+    force_reencode: bool = False,
+) -> list[str]:
+    """Build safe per-stream FFmpeg audio encoding arguments."""
+    codec = (audio_codec or "copy").lower()
+    if codec == "copy" or codec not in _AUDIO_FFMPEG_ENCODERS:
+        return ["-c:a", "copy"]
+
+    enc_name = _AUDIO_FFMPEG_ENCODERS[codec]
+    norm_br = _normalize_audio_bitrate(audio_bitrate)
+    streams = _probe_audio_streams(src)
+
+    if not streams:
+        eff_ch = audio_channels if (audio_channels and audio_channels > 0) else 2
+        eff_br = norm_br or _default_audio_bitrate(codec, eff_ch)
+        args = ["-c:a", enc_name, "-b:a", eff_br]
+        if audio_channels and audio_channels > 0:
+            args.extend(["-ac", str(audio_channels)])
+        return args
+
+    args: list[str] = ["-c:a", "copy"]
+    for idx, stream in enumerate(streams):
+        src_codec = str(stream.get("codec_name") or "").lower()
+        src_ch = int(stream.get("channels") or 2)
+        src_layout = str(stream.get("channel_layout") or "").lower()
+        downmix = audio_channels is not None and audio_channels > 0 and src_ch > audio_channels
+        target_ch = audio_channels if downmix else src_ch
+
+        if target_ch <= 0 or target_ch > 8:
+            continue
+        if not force_reencode and src_codec == codec and not downmix:
+            continue
+
+        eff_br = norm_br or _default_audio_bitrate(codec, target_ch)
+        args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
+        if downmix:
+            args.extend([f"-ac:a:{idx}", str(audio_channels)])
+        elif codec == "opus":
+            norm_layout = _normalized_opus_layout(target_ch, src_layout)
+            if norm_layout:
+                args.extend([f"-filter:a:{idx}", f"aformat=channel_layouts={norm_layout}"])
+
+    return args
 
 
 def load_plan(plan_path: Path | str) -> dict[str, Any]:
@@ -81,6 +201,13 @@ def validate_plan(data: dict[str, Any]) -> list[str]:
                 errors.append(f"Action #{i} ({act_type}) missing 'src'")
             if not act.get("dst"):
                 errors.append(f"Action #{i} ({act_type}) missing 'dst'")
+            if act_type == "transcode":
+                ac = act.get("audio_codec")
+                if ac is not None and str(ac).lower() not in _SUPPORTED_AUDIO_CODECS:
+                    errors.append(f"Action #{i} (transcode) has unsupported audio_codec: {ac}")
+                ach = act.get("audio_channels")
+                if ach is not None and (not isinstance(ach, int) or isinstance(ach, bool) or ach <= 0):
+                    errors.append(f"Action #{i} (transcode) has invalid audio_channels: {ach}")
 
     return errors
 
@@ -190,11 +317,18 @@ def execute_action(
     elif act_type == "transcode":
         backend = action.get("backend", "vaapi")
         encoder = action.get("encoder", "av1_vaapi")
-        device = action.get("device", "/dev/dri/renderD128")
+        video_copy = (encoder == "copy") or (action.get("video_codec") == "copy")
         default_quality = _default_quality_for_encoder(encoder)
         raw_quality = action.get("quality")
         quality = default_quality if raw_quality is None else raw_quality
-        report(f"[TRANSCODE] {src.name} ({encoder}, Q={quality}) -> {dst}")
+        audio_codec = str(action.get("audio_codec") or "copy").lower()
+        audio_bitrate = action.get("audio_bitrate")
+        audio_channels = action.get("audio_channels")
+        force_reencode = bool(action.get("force_reencode", False))
+
+        audio_desc = f", audio={audio_codec}" if audio_codec != "copy" else ""
+        video_desc = "copy" if video_copy else f"{encoder}, Q={quality}"
+        report(f"[TRANSCODE] {src.name} ({video_desc}{audio_desc}) -> {dst}")
         if dry_run:
             return True
 
@@ -203,41 +337,80 @@ def execute_action(
             tmp_dst.unlink()
 
         ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+        audio_args = _build_audio_ffmpeg_args(
+            src=src,
+            audio_codec=audio_codec,
+            audio_bitrate=audio_bitrate,
+            audio_channels=audio_channels,
+            force_reencode=force_reencode,
+        )
         cmd: list[str] = [ffmpeg, "-y"]
 
-        if backend == "vaapi":
+        if video_copy:
+            cmd.extend([
+                "-i", str(src),
+                "-map", "0:v",
+                "-map", "0:a?",
+                "-map", "0:s?",
+                "-map", "0:t?",
+                "-c:v", "copy",
+                *audio_args,
+                "-c:s", "copy",
+                "-c:t", "copy",
+                str(tmp_dst),
+            ])
+        elif backend == "vaapi":
+            device = action.get("device", "/dev/dri/renderD128")
             dev_str = device if (device and os.path.exists(device)) else "/dev/dri/renderD128"
             cmd.extend([
                 "-hwaccel", "vaapi",
                 "-vaapi_device", dev_str,
                 "-hwaccel_output_format", "vaapi",
                 "-i", str(src),
-                "-vf", "format=nv12|vaapi,hwupload",
-                "-c:v", encoder,
+                "-map", "0:v",
+                "-map", "0:a?",
+                "-map", "0:s?",
+                "-map", "0:t?",
+                "-c:v", "copy",
+                "-c:v:0", encoder,
+                "-filter:v:0", "format=nv12|vaapi,hwupload",
                 "-rc_mode", "CQP",
                 "-global_quality", str(quality),
-                "-c:a", "copy",
+                *audio_args,
                 "-c:s", "copy",
+                "-c:t", "copy",
                 str(tmp_dst),
             ])
         elif backend == "nvenc":
             cmd.extend([
                 "-hwaccel", "cuda",
                 "-i", str(src),
-                "-c:v", encoder,
+                "-map", "0:v",
+                "-map", "0:a?",
+                "-map", "0:s?",
+                "-map", "0:t?",
+                "-c:v", "copy",
+                "-c:v:0", encoder,
                 "-cq", str(quality),
-                "-c:a", "copy",
+                *audio_args,
                 "-c:s", "copy",
+                "-c:t", "copy",
                 str(tmp_dst),
             ])
         else:
             # Software fallback
             cmd.extend([
                 "-i", str(src),
-                "-c:v", encoder,
+                "-map", "0:v",
+                "-map", "0:a?",
+                "-map", "0:s?",
+                "-map", "0:t?",
+                "-c:v", "copy",
+                "-c:v:0", encoder,
                 "-crf", str(quality),
-                "-c:a", "copy",
+                *audio_args,
                 "-c:s", "copy",
+                "-c:t", "copy",
                 str(tmp_dst),
             ])
 
@@ -293,8 +466,16 @@ def execute_plan(
     plan_path: Path | str,
     dry_run: bool = False,
     progress_cb: Callable[[str], None] | None = None,
+    audio_codec: str | None = None,
+    audio_bitrate: str | int | None = None,
+    audio_channels: int | None = None,
 ) -> bool:
     """Execute all actions in plan.json."""
+    if audio_codec is not None and audio_codec.lower() not in _SUPPORTED_AUDIO_CODECS:
+        raise PlanError(f"Unsupported audio_codec override: {audio_codec}")
+    if audio_channels is not None and audio_channels <= 0:
+        raise PlanError(f"Invalid audio_channels override: {audio_channels}")
+
     data = load_plan(plan_path)
     errs = validate_plan(data)
     if errs:
@@ -311,7 +492,18 @@ def execute_plan(
         print(f"==> {prefix}Executing plan with {total} action(s)...")
 
     for i, act in enumerate(actions, 1):
-        if execute_action(act, dry_run=dry_run, progress_cb=progress_cb):
+        eff_act = act
+        if act.get("type") == "transcode" and (
+            audio_codec is not None or audio_bitrate is not None or audio_channels is not None
+        ):
+            eff_act = dict(act)
+            if audio_codec is not None:
+                eff_act["audio_codec"] = audio_codec.lower()
+            if audio_bitrate is not None:
+                eff_act["audio_bitrate"] = audio_bitrate
+            if audio_channels is not None:
+                eff_act["audio_channels"] = audio_channels
+        if execute_action(eff_act, dry_run=dry_run, progress_cb=progress_cb):
             success_count += 1
 
     summary = f"\n==> {prefix}Finished: {success_count}/{total} action(s) successful."

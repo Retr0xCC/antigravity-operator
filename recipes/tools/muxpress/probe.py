@@ -83,6 +83,34 @@ def is_already_encoded(filepath: Path, target_codec: str = "hevc", probe_data: d
     return codec == target_codec
 
 
+def get_audio_streams(filepath: Path, probe_data: dict | None = None) -> list[dict]:
+    """Return list of audio stream dicts from ffprobe metadata."""
+    data = probe_data if probe_data is not None else probe_file(filepath)
+    return [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
+
+
+def has_compressible_audio(
+    filepath: Path,
+    target_codec: str,
+    target_channels: int | None = None,
+    force_reencode: bool = False,
+    probe_data: dict | None = None,
+) -> bool:
+    """Return True if file has at least one audio stream needing re-encoding."""
+    codec = (target_codec or "copy").lower()
+    if codec == "copy":
+        return False
+    streams = get_audio_streams(filepath, probe_data=probe_data)
+    for stream in streams:
+        src_codec = str(stream.get("codec_name") or "").lower()
+        src_ch = int(stream.get("channels") or 2)
+        downmix = target_channels is not None and target_channels > 0 and src_ch > target_channels
+        eff_ch = target_channels if downmix else src_ch
+        if 0 < eff_ch <= 8 and (force_reencode or src_codec != codec or downmix):
+            return True
+    return False
+
+
 def get_first_audio_title(filepath: Path, probe_data: dict | None = None) -> str | None:
     """Get the title or language of the first audio stream in the file if present."""
     data = probe_data if probe_data is not None else probe_file(filepath)

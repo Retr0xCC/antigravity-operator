@@ -16,7 +16,83 @@ from pathlib import Path
 
 from .cleanup import TempFileGuard
 from .models import EncoderSettings
-from .probe import is_already_encoded, get_video_codec
+from .probe import get_audio_streams, get_video_codec, has_compressible_audio, is_already_encoded, probe_file
+
+
+_AUDIO_ENCODERS = {"opus": "libopus", "aac": "aac"}
+_OPUS_DEFAULT_BITRATES = {1: "64k", 2: "128k", 6: "224k", 8: "256k"}
+_AAC_DEFAULT_BITRATES = {1: "96k", 2: "160k", 6: "320k", 8: "384k"}
+
+
+def _default_audio_bitrate(audio_codec: str, channels: int) -> str:
+    """Return transparent target bitrate based on audio codec and channel count."""
+    table = _OPUS_DEFAULT_BITRATES if audio_codec == "opus" else _AAC_DEFAULT_BITRATES
+    if channels <= 1:
+        return table[1]
+    if channels <= 2:
+        return table[2]
+    if channels <= 6:
+        return table[6]
+    return table[8]
+
+
+def _normalized_opus_layout(channels: int, layout: str) -> str | None:
+    """Return standard layout when libopus requires normalization (e.g. '5.1(side)' -> '5.1')."""
+    if channels <= 2:
+        return None
+    standard = {3: "3.0", 4: "4.0", 5: "5.0", 6: "5.1", 7: "6.1", 8: "7.1"}.get(channels)
+    if not standard:
+        return None
+    if not layout or "side" in layout or "wide" in layout or layout != standard:
+        return standard
+    return None
+
+
+def build_audio_args(
+    input_file: Path,
+    settings: EncoderSettings,
+    probe_data: dict | None = None,
+) -> list[str]:
+    """Build per-stream FFmpeg audio arguments for copy, opus, or aac."""
+    codec = (settings.audio_codec or "copy").lower()
+    if codec == "copy" or codec not in _AUDIO_ENCODERS:
+        return ["-c:a", "copy"]
+
+    enc_name = _AUDIO_ENCODERS[codec]
+    streams = get_audio_streams(input_file, probe_data=probe_data) if input_file.is_file() else []
+    target_ch_opt = settings.audio_channels if (settings.audio_channels and settings.audio_channels > 0) else None
+
+    if not streams:
+        eff_ch = target_ch_opt or 2
+        eff_br = settings.audio_bitrate or _default_audio_bitrate(codec, eff_ch)
+        args = ["-c:a", enc_name, "-b:a", eff_br]
+        if target_ch_opt:
+            args.extend(["-ac", str(target_ch_opt)])
+        return args
+
+    args: list[str] = ["-c:a", "copy"]
+    for idx, stream in enumerate(streams):
+        src_codec = str(stream.get("codec_name") or "").lower()
+        src_ch = int(stream.get("channels") or 2)
+        src_layout = str(stream.get("channel_layout") or "").lower()
+        downmix = target_ch_opt is not None and src_ch > target_ch_opt
+        eff_ch = target_ch_opt if downmix else src_ch
+
+        if eff_ch <= 0 or eff_ch > 8:
+            continue
+        if not settings.force_reencode and src_codec == codec and not downmix:
+            continue
+
+        eff_br = settings.audio_bitrate or _default_audio_bitrate(codec, eff_ch)
+        args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
+        if downmix and target_ch_opt:
+            args.extend([f"-ac:a:{idx}", str(target_ch_opt)])
+        elif codec == "opus":
+            norm_layout = _normalized_opus_layout(eff_ch, src_layout)
+            if norm_layout:
+                args.extend([f"-filter:a:{idx}", f"aformat=channel_layouts={norm_layout}"])
+
+    return args
 
 
 def get_default_render_device() -> str:
@@ -52,6 +128,7 @@ def build_vaapi_command(
     else:
         enc_name = "h264_vaapi"
 
+    audio_args = build_audio_args(input_file, settings)
     cmd = [
         "ffmpeg",
         "-y",
@@ -61,14 +138,16 @@ def build_vaapi_command(
         "-stats",
         "-vaapi_device", device,
         "-i", str(input_file),
-        "-map", "0",
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-map", "0:t?",
         "-c:v", "copy",
-        "-c:a", "copy",
         "-c:s", "copy",
-        "-c:d", "copy",
         "-c:t", "copy",
+        *audio_args,
         "-c:v:0", enc_name,
-        "-vf", "format=nv12|p010,hwupload",
+        "-filter:v:0", "format=nv12|p010,hwupload",
         "-rc_mode", "CQP",
         "-global_quality", str(settings.quality),
     ]
@@ -86,6 +165,7 @@ def build_nvenc_command(
     codec = settings.codec.lower()
     enc_name = "av1_nvenc" if codec == "av1" else "hevc_nvenc"
 
+    audio_args = build_audio_args(input_file, settings)
     cmd = [
         "ffmpeg",
         "-y",
@@ -95,12 +175,14 @@ def build_nvenc_command(
         "-stats",
         "-hwaccel", "cuda",
         "-i", str(input_file),
-        "-map", "0",
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-map", "0:t?",
         "-c:v", "copy",
-        "-c:a", "copy",
         "-c:s", "copy",
-        "-c:d", "copy",
         "-c:t", "copy",
+        *audio_args,
         "-c:v:0", enc_name,
         "-profile:v", "main10",
         "-pix_fmt", "p010le",
@@ -134,6 +216,7 @@ def build_software_command(
         enc_name = "libx264"
         quality_args = ["-crf", str(settings.quality), "-preset", "medium"]
 
+    audio_args = build_audio_args(input_file, settings)
     cmd = [
         "ffmpeg",
         "-y",
@@ -142,24 +225,56 @@ def build_software_command(
         "-loglevel", "warning",
         "-stats",
         "-i", str(input_file),
-        "-map", "0",
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-map", "0:t?",
         "-c:v", "copy",
-        "-c:a", "copy",
         "-c:s", "copy",
-        "-c:d", "copy",
         "-c:t", "copy",
+        *audio_args,
         "-c:v:0", enc_name,
     ] + quality_args + [str(temp_output)]
 
     return cmd
 
 
-def build_encode_command(
+def build_video_copy_command(
     input_file: Path,
     temp_output: Path,
     settings: EncoderSettings,
 ) -> list[str]:
+    """Build FFmpeg command that copies video and compresses audio only."""
+    audio_args = build_audio_args(input_file, settings)
+    return [
+        "ffmpeg",
+        "-y",
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-stats",
+        "-i", str(input_file),
+        "-map", "0:v",
+        "-map", "0:a?",
+        "-map", "0:s?",
+        "-map", "0:t?",
+        "-c:v", "copy",
+        "-c:s", "copy",
+        "-c:t", "copy",
+        *audio_args,
+        str(temp_output),
+    ]
+
+
+def build_encode_command(
+    input_file: Path,
+    temp_output: Path,
+    settings: EncoderSettings,
+    video_copy: bool = False,
+) -> list[str]:
     """Dispatch and construct the appropriate FFmpeg command based on backend."""
+    if video_copy:
+        return build_video_copy_command(input_file, temp_output, settings)
     backend = (settings.backend or "vaapi").lower()
     if backend == "nvenc":
         return build_nvenc_command(input_file, temp_output, settings)
@@ -180,28 +295,45 @@ def compress_video(
     Returns:
         (success, message)
     """
+    video_copy = False
     if target_file.is_file():
-        # Check if file is already encoded in target codec (or better)
-        if not settings.force_reencode and is_already_encoded(target_file, target_codec=settings.codec):
-            current_codec = get_video_codec(target_file) or "target codec"
-            return True, f"SKIPPED: Already encoded in {current_codec.upper()}"
+        probe_data = probe_file(target_file)
+        video_ok = not settings.force_reencode and is_already_encoded(
+            target_file, target_codec=settings.codec, probe_data=probe_data
+        )
+        audio_needs_encode = has_compressible_audio(
+            target_file,
+            target_codec=settings.audio_codec,
+            target_channels=settings.audio_channels,
+            force_reencode=settings.force_reencode,
+            probe_data=probe_data,
+        )
+        if video_ok:
+            if not audio_needs_encode:
+                current_codec = get_video_codec(target_file, probe_data=probe_data) or "target codec"
+                return True, f"SKIPPED: Already encoded in {current_codec.upper()}"
+            video_copy = True
     elif not dry_run:
         return False, f"File not found: {target_file}"
 
     temp_output = target_file.with_name(f"{target_file.stem}.temp.mkv")
 
-    cmd = build_encode_command(target_file, temp_output, settings)
+    cmd = build_encode_command(target_file, temp_output, settings, video_copy=video_copy)
 
     if dry_run:
         if verbose:
-            print(f"[DRY-RUN] Compress command ({settings.backend.upper()} - {settings.codec.upper()}) for {target_file.name}:")
+            v_tag = "COPY" if video_copy else settings.codec.upper()
+            a_tag = f" + AUDIO:{settings.audio_codec.upper()}" if settings.audio_codec != "copy" else ""
+            print(f"[DRY-RUN] Compress command ({settings.backend.upper()} - {v_tag}{a_tag}) for {target_file.name}:")
             print("  " + " ".join(f'"{arg}"' if " " in arg else arg for arg in cmd))
         return True, "DRY-RUN: Command simulated"
 
     with TempFileGuard(temp_output) as guard:
         try:
             if verbose:
-                print(f">>> Running {settings.backend.upper()} {settings.codec.upper()} compression:")
+                v_tag = "COPY" if video_copy else settings.codec.upper()
+                a_tag = f" + AUDIO:{settings.audio_codec.upper()}" if settings.audio_codec != "copy" else ""
+                print(f">>> Running {settings.backend.upper()} {v_tag}{a_tag} compression:")
                 print("  " + " ".join(f'"{arg}"' if " " in arg else arg for arg in cmd))
 
             orig_size = target_file.stat().st_size

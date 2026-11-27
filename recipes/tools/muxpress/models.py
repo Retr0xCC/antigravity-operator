@@ -70,7 +70,7 @@ class EncoderSettings:
     qp: int | None = None
     gpu: int = 0
     force_hevc: bool = False
-    audio_codec: str = "copy"  # "copy", "opus", "aac"
+    audio_codec: str = "opus"  # "opus", "aac", "copy"
     audio_bitrate: str | None = None  # e.g. "128k" (None = auto per channel count)
     audio_channels: int | None = None  # e.g. 2 to downmix surround to stereo
 

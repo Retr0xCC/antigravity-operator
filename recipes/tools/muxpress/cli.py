@@ -141,8 +141,8 @@ Examples:
     encoder_group.add_argument(
         "--audio-codec",
         choices=["copy", "opus", "aac"],
-        default=os.environ.get("OPERATE_AUDIO_CODEC", "copy"),
-        help="Target audio codec: 'copy' (keep original), 'opus' (best compression), 'aac' (universal browser support). Default: env OPERATE_AUDIO_CODEC or copy.",
+        default=os.environ.get("OPERATE_AUDIO_CODEC", "opus"),
+        help="Target audio codec: 'opus' (default, best compression), 'aac' (universal browser support), or 'copy'. Default: env OPERATE_AUDIO_CODEC or opus.",
     )
     encoder_group.add_argument(
         "--audio-bitrate",

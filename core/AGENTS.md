@@ -15,7 +15,7 @@ Your mission is to inspect raw media downloads or existing library folders, clas
    - `host_input_path`: The real path on the host system corresponding to `/media/input`.
    - `host_output_path`: The real target directory on the host system (e.g. `/mnt/storage/Media/TV`).
    - `mode`: Target operation mode (`link`, `remux`, `compress`, `full`).
-   - `audio_codec`, `audio_bitrate`, `audio_channels`: Audio compression preferences (`copy`, `opus`, or `aac`).
+   - `audio_codec`, `audio_bitrate`, `audio_channels`: Audio compression preferences (`opus` by default in `compress`/`full`, or `aac`/`copy`).
    - `gpu`: The detected host hardware acceleration profile (`vendor`, `backend`, `codec`, `encoder`, `device`, `quality`, `max_bitrate`, `force_reencode`).
 3. **Host Paths in Output**:
    When mapping paths in your output plan, **always translate `/media/input/...` back to `host_input_path/...`**.

@@ -89,24 +89,94 @@ def get_audio_streams(filepath: Path, probe_data: dict | None = None) -> list[di
     return [s for s in data.get("streams", []) if s.get("codec_type") == "audio"]
 
 
+_COMPACT_LOSSY_CODECS = ("opus", "aac", "mp3", "vorbis")
+_DEFAULT_AUDIO_BITRATES_BPS = {
+    "opus": {1: 64_000, 2: 128_000, 6: 224_000, 8: 256_000},
+    "aac": {1: 96_000, 2: 160_000, 6: 320_000, 8: 384_000},
+}
+
+
+def extract_audio_stream_bps(stream: dict) -> int | None:
+    """Extract audio stream bitrate in bps from ffprobe bit_rate or MKV BPS tags."""
+    raw = stream.get("bit_rate")
+    if raw is not None and str(raw).isdigit():
+        return int(raw)
+    tags = stream.get("tags") or {}
+    for key, val in tags.items():
+        if (key == "BPS" or key.startswith("BPS-")) and str(val).isdigit():
+            return int(val)
+    return None
+
+
+def parse_bitrate_bps(bitrate: str | None) -> int | None:
+    """Parse bitrate string like '128k' into bits per second."""
+    if not bitrate:
+        return None
+    val = str(bitrate).strip().lower()
+    try:
+        if val.endswith("k"):
+            return int(float(val[:-1]) * 1000)
+        if val.endswith("m"):
+            return int(float(val[:-1]) * 1_000_000)
+        return int(val)
+    except ValueError:
+        return None
+
+
+def is_audio_stream_already_compact(
+    stream: dict,
+    target_codec: str,
+    target_bitrate_bps: int | None = None,
+    target_channels: int | None = None,
+    force_reencode: bool = False,
+) -> bool:
+    """Return True if an audio stream should be copied instead of re-encoded."""
+    if force_reencode:
+        return False
+    src_codec = str(stream.get("codec_name") or "").lower()
+    src_ch = int(stream.get("channels") or 2)
+    downmix = target_channels is not None and target_channels > 0 and src_ch > target_channels
+    if downmix:
+        return False
+    if src_codec == target_codec:
+        return True
+    if src_codec in _COMPACT_LOSSY_CODECS:
+        src_bps = extract_audio_stream_bps(stream)
+        if src_bps is not None and target_bitrate_bps is not None and src_bps <= target_bitrate_bps:
+            return True
+    return False
+
+
 def has_compressible_audio(
     filepath: Path,
     target_codec: str,
     target_channels: int | None = None,
     force_reencode: bool = False,
     probe_data: dict | None = None,
+    target_bitrate: str | None = None,
 ) -> bool:
     """Return True if file has at least one audio stream needing re-encoding."""
     codec = (target_codec or "copy").lower()
     if codec == "copy":
         return False
     streams = get_audio_streams(filepath, probe_data=probe_data)
+    br_table = _DEFAULT_AUDIO_BITRATES_BPS.get(codec, _DEFAULT_AUDIO_BITRATES_BPS["opus"])
+    explicit_bps = parse_bitrate_bps(target_bitrate)
     for stream in streams:
-        src_codec = str(stream.get("codec_name") or "").lower()
         src_ch = int(stream.get("channels") or 2)
         downmix = target_channels is not None and target_channels > 0 and src_ch > target_channels
         eff_ch = target_channels if downmix else src_ch
-        if 0 < eff_ch <= 8 and (force_reencode or src_codec != codec or downmix):
+        if not (0 < eff_ch <= 8):
+            continue
+        ch_bucket = 1 if eff_ch <= 1 else (2 if eff_ch <= 2 else (6 if eff_ch <= 6 else 8))
+        eff_bps = explicit_bps or br_table[ch_bucket]
+        if not is_audio_stream_already_compact(
+            stream,
+            target_codec=codec,
+            target_bitrate_bps=eff_bps,
+            target_channels=target_channels,
+            force_reencode=force_reencode,
+        ):
             return True
     return False
 

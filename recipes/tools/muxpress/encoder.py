@@ -16,7 +16,15 @@ from pathlib import Path
 
 from .cleanup import TempFileGuard
 from .models import EncoderSettings
-from .probe import get_audio_streams, get_video_codec, has_compressible_audio, is_already_encoded, probe_file
+from .probe import (
+    get_audio_streams,
+    get_video_codec,
+    has_compressible_audio,
+    is_already_encoded,
+    is_audio_stream_already_compact,
+    parse_bitrate_bps,
+    probe_file,
+)
 
 
 _AUDIO_ENCODERS = {"opus": "libopus", "aac": "aac"}
@@ -72,7 +80,6 @@ def build_audio_args(
 
     args: list[str] = ["-c:a", "copy"]
     for idx, stream in enumerate(streams):
-        src_codec = str(stream.get("codec_name") or "").lower()
         src_ch = int(stream.get("channels") or 2)
         src_layout = str(stream.get("channel_layout") or "").lower()
         downmix = target_ch_opt is not None and src_ch > target_ch_opt
@@ -80,10 +87,16 @@ def build_audio_args(
 
         if eff_ch <= 0 or eff_ch > 8:
             continue
-        if not settings.force_reencode and src_codec == codec and not downmix:
+        eff_br = settings.audio_bitrate or _default_audio_bitrate(codec, eff_ch)
+        if is_audio_stream_already_compact(
+            stream,
+            target_codec=codec,
+            target_bitrate_bps=parse_bitrate_bps(eff_br),
+            target_channels=target_ch_opt,
+            force_reencode=settings.force_reencode,
+        ):
             continue
 
-        eff_br = settings.audio_bitrate or _default_audio_bitrate(codec, eff_ch)
         args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
         if downmix and target_ch_opt:
             args.extend([f"-ac:a:{idx}", str(target_ch_opt)])
@@ -307,6 +320,7 @@ def compress_video(
             target_channels=settings.audio_channels,
             force_reencode=settings.force_reencode,
             probe_data=probe_data,
+            target_bitrate=settings.audio_bitrate,
         )
         if video_ok:
             if not audio_needs_encode:

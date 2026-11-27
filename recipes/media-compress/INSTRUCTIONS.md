@@ -17,6 +17,6 @@ Your mission is to re-encode high-bitrate or legacy video streams into modern co
 4. **Use Built-in Muxpress CLI:**
    - Run compression via:
      ```bash
-     muxpress "<target_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" --quality "${OPERATE_QUALITY:-28}" --audio-codec "${OPERATE_AUDIO_CODEC:-copy}" [--force-reencode]
+     muxpress "<target_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" --quality "${OPERATE_QUALITY:-28}" --audio-codec "${OPERATE_AUDIO_CODEC:-opus}" [--force-reencode]
      ```
    - Muxpress handles probe checks, hardware acceleration (AMD VA-API with `av1_vaapi`/`hevc_vaapi` or NVIDIA with `hevc_nvenc`), atomic replacement, and rollback automatically.

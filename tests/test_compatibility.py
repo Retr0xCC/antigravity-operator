@@ -328,18 +328,24 @@ class TestHostCompatibility(unittest.TestCase):
             self.assertEqual(f.read_bytes(), b"KEEP_ME")
 
     def test_host_profile_audio_options(self):
-        """Verify audio_codec, audio_bitrate normalization, and audio_channels in host_profile."""
+        """Verify audio_codec defaults ('opus' for compress/full, 'copy' for link/remux) and normalization."""
         with tempfile.TemporaryDirectory() as tmpdir:
             src = Path(tmpdir) / "Show"
             src.mkdir()
+            compress_default = build_host_profile(source_dir=src, mode="compress")
+            self.assertEqual(compress_default["audio_codec"], "opus")
+
+            link_default = build_host_profile(source_dir=src, mode="link")
+            self.assertEqual(link_default["audio_codec"], "copy")
+
             profile = build_host_profile(
                 source_dir=src,
                 mode="compress",
-                audio_codec="opus",
+                audio_codec="aac",
                 audio_bitrate="128",
                 audio_channels=2,
             )
-            self.assertEqual(profile["audio_codec"], "opus")
+            self.assertEqual(profile["audio_codec"], "aac")
             self.assertEqual(profile["audio_bitrate"], "128k")
             self.assertEqual(profile["audio_channels"], 2)
 
@@ -382,9 +388,9 @@ class TestHostCompatibility(unittest.TestCase):
             src.write_bytes(b"ORIG_" * 100)
 
             probe_streams = [
-                {"index": 1, "codec_name": "ac3", "channels": 6, "channel_layout": "5.1(side)"},
+                {"index": 1, "codec_name": "dts", "channels": 6, "channel_layout": "5.1(side)", "bit_rate": "1536000"},
                 {"index": 2, "codec_name": "opus", "channels": 2, "channel_layout": "stereo"},
-                {"index": 3, "codec_name": "dts", "channels": 2, "channel_layout": "stereo"},
+                {"index": 3, "codec_name": "aac", "channels": 2, "channel_layout": "stereo", "tags": {"BPS": "128000"}},
             ]
             captured_cmds = []
 
@@ -401,22 +407,20 @@ class TestHostCompatibility(unittest.TestCase):
                     "dst": str(dst),
                     "backend": "vaapi",
                     "encoder": "av1_vaapi",
-                    "audio_codec": "opus",
                 })
 
             self.assertTrue(ok)
             cmd = captured_cmds[0]
-            # Stream 0: AC3 5.1(side) -> libopus 224k + normalized 5.1 layout
+            # Default audio_codec for transcode is opus:
+            # Stream 0: DTS 5.1(side) 1536k -> libopus 224k + normalized 5.1 layout
             self.assertIn("-c:a:0", cmd)
             self.assertEqual(cmd[cmd.index("-c:a:0") + 1], "libopus")
             self.assertEqual(cmd[cmd.index("-b:a:0") + 1], "224k")
             self.assertEqual(cmd[cmd.index("-filter:a:0") + 1], "aformat=channel_layouts=5.1")
-            # Stream 1: already opus -> stays copied via baseline -c:a copy
+            # Stream 1: already opus -> copied
             self.assertNotIn("-c:a:1", cmd)
-            # Stream 2: DTS 2.0 -> libopus 128k without channel layout filter
-            self.assertEqual(cmd[cmd.index("-c:a:2") + 1], "libopus")
-            self.assertEqual(cmd[cmd.index("-b:a:2") + 1], "128k")
-            self.assertNotIn("-filter:a:2", cmd)
+            # Stream 2: already compact 128k AAC -> copied without lossy-to-lossy re-encode
+            self.assertNotIn("-c:a:2", cmd)
 
     def test_transcode_audio_only_video_copy_and_downmix_via_apply_override(self):
         """Verify apply --audio-codec/--audio-channels override and encoder='copy' audio-only transcode."""

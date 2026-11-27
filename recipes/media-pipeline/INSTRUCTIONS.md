@@ -40,7 +40,7 @@ When the source path is already inside `/storage/Media` (e.g. user watched a rel
      - If video is older codec (e.g. h264, mpeg2, vc1), always re-encode to the modern target codec.
    - **Muxpress CLI execution:**
      Execute compression using the built-in Muxpress command:
-     `muxpress "<input_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" --quality "${OPERATE_QUALITY:-28}" --audio-codec "${OPERATE_AUDIO_CODEC:-copy}"`
+     `muxpress "<input_path>" --compress-only --backend "${OPERATE_GPU_BACKEND:-vaapi}" --codec "${OPERATE_VIDEO_CODEC:-av1}" --quality "${OPERATE_QUALITY:-28}" --audio-codec "${OPERATE_AUDIO_CODEC:-opus}"`
 3. **Atomic Commit & Rollback:**
    - If compressed file is smaller: replace original `.mkv` (`os.replace`) and remove external companion files (now embedded in the container).
    - If compressed file is larger: delete temp file, rollback to original `.mkv`.

@@ -66,6 +66,11 @@ def normalize_audio_bitrate(bitrate: str | int | None) -> str | None:
     return f"{val}k" if val.isdigit() else val
 
 
+def default_audio_codec_for_mode(mode: str) -> str:
+    """Return default audio codec for the given operating mode."""
+    return "opus" if mode in ("compress", "full") else "copy"
+
+
 def build_host_profile(
     source_dir: Path,
     dest_dir: Path | None = None,
@@ -73,7 +78,7 @@ def build_host_profile(
     quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
-    audio_codec: str = "copy",
+    audio_codec: str | None = None,
     audio_bitrate: str | int | None = None,
     audio_channels: int | None = None,
 ) -> dict:
@@ -83,6 +88,7 @@ def build_host_profile(
     effective_quality = (
         quality if quality is not None else default_quality_for_encoder(gpu.recommended_encoder)
     )
+    effective_audio_codec = (audio_codec or default_audio_codec_for_mode(mode)).lower()
     return {
         "host_input_path": str(source_dir.resolve()),
         "host_output_path": str(resolved_dest),
@@ -90,7 +96,7 @@ def build_host_profile(
         "quality": effective_quality,
         "max_bitrate": max_bitrate,
         "force_reencode": force_reencode,
-        "audio_codec": (audio_codec or "copy").lower(),
+        "audio_codec": effective_audio_codec,
         "audio_bitrate": normalize_audio_bitrate(audio_bitrate),
         "audio_channels": audio_channels,
         "gpu": gpu.to_dict(),
@@ -161,7 +167,7 @@ def run_sandbox_planner(
     quality: int | None = None,
     max_bitrate: int | None = None,
     force_reencode: bool = False,
-    audio_codec: str = "copy",
+    audio_codec: str | None = None,
     audio_bitrate: str | int | None = None,
     audio_channels: int | None = None,
     headless: bool = False,

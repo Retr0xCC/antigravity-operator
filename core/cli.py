@@ -187,12 +187,12 @@ def main(argv: list[str] | None = None) -> int:
     # Subcommand: doctor
     subparsers.add_parser("doctor", help="Check host readiness (GPU, SBX/Docker, media tools)")
 
-    def add_audio_args(p: argparse.ArgumentParser, *, default_codec: str | None):
+    def add_audio_args(p: argparse.ArgumentParser, *, default_codec: str | None, codec_help: str):
         p.add_argument(
             "--audio-codec",
             choices=["copy", "opus", "aac"],
             default=default_codec,
-            help="Audio compression codec for compress/full modes: 'copy' (keep original), 'opus' (best compression), 'aac' (max browser compatibility)",
+            help=codec_help,
         )
         p.add_argument(
             "--audio-bitrate",
@@ -215,7 +215,11 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--quality", "-q", type=int, default=None, help="Transcode target quality (global_quality/QP/CRF; default: 85 for av1_vaapi, 28 otherwise)")
         p.add_argument("--max-bitrate", type=int, help="Maximum video bitrate threshold in kbps")
         p.add_argument("--force-reencode", action="store_true", help="Force re-encoding even if codec matches")
-        add_audio_args(p, default_codec="copy")
+        add_audio_args(
+            p,
+            default_codec=None,
+            codec_help="Audio codec for compress/full modes: 'opus' (default), 'aac', or 'copy' (default for link/remux)",
+        )
         p.add_argument("--image", help="Docker image for sandbox planner (default: auto-detected)")
         p.add_argument("--headless", action="store_true", help="Run planning non-interactively and exit automatically")
         p.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
@@ -228,7 +232,11 @@ def main(argv: list[str] | None = None) -> int:
     p_apply = subparsers.add_parser("apply", help="Execute an existing plan.json on the host")
     p_apply.add_argument("plan_file", help="Path to plan.json")
     p_apply.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
-    add_audio_args(p_apply, default_codec=None)
+    add_audio_args(
+        p_apply,
+        default_codec=None,
+        codec_help="Override audio codec for transcode actions ('opus', 'aac', 'copy')",
+    )
 
     # Subcommand: run
     p_run = subparsers.add_parser("run", help="Generate plan in sandbox, review summary, and apply on host")

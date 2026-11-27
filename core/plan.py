@@ -92,6 +92,36 @@ def _normalized_opus_layout(channels: int, layout: str) -> str | None:
     return None
 
 
+_COMPACT_LOSSY_CODECS = ("opus", "aac", "mp3", "vorbis")
+
+
+def _parse_bitrate_bps(bitrate: str | None) -> int | None:
+    """Parse FFmpeg bitrate string (e.g. '128k') into bits per second."""
+    if not bitrate:
+        return None
+    val = str(bitrate).strip().lower()
+    try:
+        if val.endswith("k"):
+            return int(float(val[:-1]) * 1000)
+        if val.endswith("m"):
+            return int(float(val[:-1]) * 1_000_000)
+        return int(val)
+    except ValueError:
+        return None
+
+
+def _extract_stream_bps(stream: dict[str, Any]) -> int | None:
+    """Extract audio stream bitrate in bps from ffprobe bit_rate or MKV BPS tags."""
+    raw = stream.get("bit_rate")
+    if raw is not None and str(raw).isdigit():
+        return int(raw)
+    tags = stream.get("tags") or {}
+    for key, val in tags.items():
+        if (key == "BPS" or key.startswith("BPS-")) and str(val).isdigit():
+            return int(val)
+    return None
+
+
 def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
     """Inspect audio streams in src via ffprobe; returns empty list on fallback."""
     ffprobe = shutil.which("ffprobe")
@@ -101,7 +131,7 @@ def _probe_audio_streams(src: Path) -> list[dict[str, Any]]:
         ffprobe,
         "-v", "error",
         "-select_streams", "a",
-        "-show_entries", "stream=index,codec_name,channels,channel_layout",
+        "-show_entries", "stream=index,codec_name,channels,channel_layout,bit_rate:stream_tags",
         "-of", "json",
         str(src),
     ]
@@ -122,7 +152,7 @@ def _build_audio_ffmpeg_args(
     force_reencode: bool = False,
 ) -> list[str]:
     """Build safe per-stream FFmpeg audio encoding arguments."""
-    codec = (audio_codec or "copy").lower()
+    codec = (audio_codec or "opus").lower()
     if codec == "copy" or codec not in _AUDIO_FFMPEG_ENCODERS:
         return ["-c:a", "copy"]
 
@@ -148,10 +178,22 @@ def _build_audio_ffmpeg_args(
 
         if target_ch <= 0 or target_ch > 8:
             continue
-        if not force_reencode and src_codec == codec and not downmix:
-            continue
 
         eff_br = norm_br or _default_audio_bitrate(codec, target_ch)
+        target_bps = _parse_bitrate_bps(eff_br)
+        src_bps = _extract_stream_bps(stream)
+
+        if not force_reencode and not downmix:
+            if src_codec == codec:
+                continue
+            if (
+                src_codec in _COMPACT_LOSSY_CODECS
+                and src_bps is not None
+                and target_bps is not None
+                and src_bps <= target_bps
+            ):
+                continue
+
         args.extend([f"-c:a:{idx}", enc_name, f"-b:a:{idx}", eff_br])
         if downmix:
             args.extend([f"-ac:a:{idx}", str(audio_channels)])
@@ -321,7 +363,7 @@ def execute_action(
         default_quality = _default_quality_for_encoder(encoder)
         raw_quality = action.get("quality")
         quality = default_quality if raw_quality is None else raw_quality
-        audio_codec = str(action.get("audio_codec") or "copy").lower()
+        audio_codec = str(action.get("audio_codec") or "opus").lower()
         audio_bitrate = action.get("audio_bitrate")
         audio_channels = action.get("audio_channels")
         force_reencode = bool(action.get("force_reencode", False))

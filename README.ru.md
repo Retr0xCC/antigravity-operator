@@ -48,17 +48,22 @@
 
 ## Быстрый старт
 
-### 1. Проверка готовности системы
+### 1. Настройка диска (`.env`) и проверка окружения
+Скопируй `.env.example` в `.env` и укажи `MEDIA_ROOT` — корень диска с папками `Downloads/` и `Media/`:
 ```bash
+cp .env.example .env
+# В .env:
+# MEDIA_ROOT=/path/to/disk
 bin/operate doctor
 ```
-Проверит наличие Docker / SBX, хостовых мультимедиа-инструментов (`ffmpeg`, `mkvmerge`) и аппаратного видеоускорения GPU.
+Проверит наличие Docker / SBX, хостовых инструментов (`ffmpeg`, `mkvmerge`), GPU, удалённых китов из `ghcr.io` (`media-operator-kit` и `antigravity-shared-kit`) и наличие `Downloads/` + `Media/` внутри `MEDIA_ROOT`.
 
 ### 2. Полный цикл (Планирование + Интерактивное подтверждение)
 ```bash
-bin/operate run /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV
+# Путь можно задавать относительно MEDIA_ROOT (или абсолютный внутри MEDIA_ROOT)
+bin/operate run Downloads/Torrents/Sousou_no_Frieren --dest /path/to/disk/Media/TV
 ```
-1. Запустит песочницу в `:ro`.
+1. Примонтирует `MEDIA_ROOT` в постоянную песочницу `media-operator` строго в `:ro` (`/media/input:ro`), а в промпте укажет только целевую подпапку.
 2. Выведет в терминал красивую таблицу из `out/summary.md`.
 3. Спросит: `Do you want to apply this plan on the host now? [y/N]`.
 4. При подтверждении создаст структуру каталогов и жесткие ссылки `os.link`.
@@ -66,7 +71,7 @@ bin/operate run /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/st
 ### 3. Раздельные шаги (Только план или Только применение)
 ```bash
 # 1. Сгенерировать план в постоянной песочнице media-operator
-bin/operate plan /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV --out ./out
+bin/operate plan Downloads/Torrents/Sousou_no_Frieren --out ./out
 
 # 2. Изучить сгенерированный отчет
 cat ./out/summary.md
@@ -79,7 +84,7 @@ bin/operate undo ./out/journal.json
 ```
 
 ### 4. Постоянная песочница и живая очередь GPU (`bin/operate watch`)
-По умолчанию `plan`/`run` переиспользуют постоянную песочницу `media-operator` (без повторного прогрева образа; `--recreate` пересоздаст, `--ephemeral` вернёт одноразовый режим `--rm`).
+По умолчанию `plan`/`run` переиспользуют постоянную песочницу `media-operator` с RO-монтированием `MEDIA_ROOT` и общей Google-авторизацией через `antigravity-shared-kit` (`--no-shared-auth` отключает, `--recreate` пересоздаст, `--ephemeral` вернёт одноразовый режим `--rm`).
 Чтобы агент внутри SBX мог запускать GPU-кодирование и `ffprobe`-проверку прямо в ходе сессии (без проброса GPU в microVM), запусти на хосте:
 ```bash
 bin/operate watch --workspace ./workspace
@@ -107,10 +112,10 @@ bin/operate watch --workspace ./workspace
 
 ```bash
 # Пример: сжать видео в AV1 и аудио в Opus (включено по умолчанию)
-bin/operate run /mnt/storage/Media/TV/SomeShow --mode compress
+bin/operate run Media/TV/SomeShow --mode compress
 
 # При необходимости оставить исходное аудио без сжатия
-bin/operate run /mnt/storage/Media/TV/SomeShow --mode compress --audio-codec copy
+bin/operate run Media/TV/SomeShow --mode compress --audio-codec copy
 
 # Или применить/переопределить сжатие аудио на уже сгенерированном плане
 bin/operate apply ./out/plan.json --audio-codec opus

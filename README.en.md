@@ -42,20 +42,26 @@ The previous monolithic container model has been replaced with a clean two-phase
 
 ## Quick Start
 
-### 1. Check Host Readiness
+### 1. Configure Storage Disk (`.env`)
+Copy `.env.example` to `.env` and point `MEDIA_ROOT` at your disk containing sibling `Downloads/` and `Media/` folders:
 ```bash
+cp .env.example .env
+# Edit .env:
+# MEDIA_ROOT=/path/to/disk
 bin/operate doctor
 ```
+The persistent `media-operator` sandbox mounts `MEDIA_ROOT` once as `/media/input:ro` (using remote GHCR kits: `ghcr.io/retr0xcc/media-operator-kit:latest` and `ghcr.io/retr0xcc/antigravity-shared-kit:latest`).
 
 ### 2. Full Workflow (Plan + Review + Interactive Apply)
 ```bash
-bin/operate run /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV
+# Relative to MEDIA_ROOT (or pass an absolute path inside MEDIA_ROOT)
+bin/operate run Downloads/Torrents/Sousou_no_Frieren --dest /path/to/disk/Media/TV
 ```
 
 ### 3. Step-by-Step Workflow
 ```bash
 # 1. Generate plan in the persistent media-operator sandbox
-bin/operate plan /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV --out ./out
+bin/operate plan Downloads/Torrents/Sousou_no_Frieren --out ./out
 
 # 2. Review summary
 cat ./out/summary.md
@@ -68,7 +74,7 @@ bin/operate undo ./out/journal.json
 ```
 
 ### 4. Persistent Sandbox & Host GPU Job Queue (`bin/operate watch`)
-By default, `plan` and `run` reuse a persistent named SBX sandbox (`media-operator`) so the image and agent context stay warm (`--recreate` rebuilds it, `--ephemeral` restores legacy `--rm`).
+By default, `plan` and `run` reuse a persistent named SBX sandbox (`media-operator`) with `MEDIA_ROOT` mounted read-only at `/media/input:ro` and shared Google auth via `antigravity-shared-kit` (`--no-shared-auth` disables it, `--recreate` rebuilds it, `--ephemeral` restores legacy `--rm`).
 To run native host GPU transcoding and `ffprobe` checks interactively without GPU passthrough into microVM:
 ```bash
 bin/operate watch --workspace ./workspace

@@ -84,10 +84,11 @@ def _load_host_profile_roots(workspace_dir: Path | None) -> tuple[list[Path], li
     except (OSError, json.JSONDecodeError):
         return [], [], None
     host_in = profile.get("host_input_path")
+    host_mount_root = profile.get("host_mount_root") or host_in
     host_out = profile.get("host_output_path")
     in_roots = [Path(host_in).resolve()] if host_in else []
     out_roots = [Path(host_out).resolve()] if host_out else []
-    return in_roots, out_roots, host_in
+    return in_roots, out_roots, host_mount_root
 
 
 def _check_action_paths(

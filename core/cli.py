@@ -9,15 +9,31 @@ import subprocess
 import sys
 from pathlib import Path
 
+from core.config import DEFAULT_SANDBOX_NAME, StorageConfig, resolve_storage_config
 from core.gpu import detect_gpu
 from core.launcher import (
-    DEFAULT_SANDBOX_NAME,
     resolve_default_dest,
     resolve_kit_path,
+    resolve_shared_auth_kit_path,
     run_sandbox_planner,
 )
 from core.plan import execute_plan, load_plan, undo_journal, validate_plan, PlanError
 from core.watcher import watch_jobs
+
+
+def _resolve_source_path(raw_source: str, storage: StorageConfig) -> Path:
+    """Resolve source path, allowing paths relative to MEDIA_ROOT from `.env`."""
+    candidate = Path(raw_source).expanduser()
+    if candidate.is_absolute():
+        return candidate.resolve()
+    resolved_cwd = candidate.resolve()
+    if resolved_cwd.exists():
+        return resolved_cwd
+    if storage.media_root is not None:
+        rel_root = (storage.media_root / candidate).resolve()
+        if rel_root.exists():
+            return rel_root
+    return resolved_cwd
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -64,7 +80,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     # 4. Kit Location
     kit_path = resolve_kit_path()
+    shared_kit_path = resolve_shared_auth_kit_path()
     print(f"  [✓] Media Operator Kit:     {kit_path}")
+    print(f"  [✓] Shared Auth Kit:        {shared_kit_path}")
+
+    # 5. Storage Config (.env)
+    storage = resolve_storage_config()
+    if storage.media_root is None:
+        print(f"  [!] Storage (.env):         MEDIA_ROOT not set (copy .env.example to {storage.env_file})")
+    else:
+        print(f"  [✓] Storage (.env):         {storage.env_file if storage.env_exists else 'env vars'}")
+        print(f"      MEDIA_ROOT (RO mount):  {storage.media_root}")
+        dl_ok = storage.downloads_dir is not None and storage.downloads_dir.is_dir()
+        md_ok = storage.media_dir is not None and storage.media_dir.is_dir()
+        print(f"      [{'✓' if dl_ok else '✗'}] Downloads/:          {storage.downloads_dir}")
+        print(f"      [{'✓' if md_ok else '✗'}] Media/:              {storage.media_dir}")
+        storage_errors = storage.validate()
+        if storage_errors:
+            all_ok = False
+            for err in storage_errors:
+                print(f"      [✗] {err}")
+    print(f"      Sandbox Name / Shared:  {storage.sandbox_name} (shared_auth={storage.shared_auth})")
 
     if all_ok:
         print("\nAll core host requirements are satisfied!")
@@ -76,8 +112,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_plan(args: argparse.Namespace) -> int:
     """Run read-only sandbox planning to produce plan.json and summary.md."""
-    src = Path(args.source).resolve()
-    dst = Path(args.dest).resolve() if args.dest else resolve_default_dest(src)
+    storage = resolve_storage_config()
+    src = _resolve_source_path(args.source, storage)
+    dst = Path(args.dest).resolve() if args.dest else None
     out = Path(args.out or (Path.cwd() / "out")).resolve()
 
     ret, plan_file = run_sandbox_planner(
@@ -93,7 +130,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
-        sandbox_name=getattr(args, "sandbox_name", DEFAULT_SANDBOX_NAME),
+        shared_auth=False if getattr(args, "no_shared_auth", False) else None,
+        mount_root=getattr(args, "mount_root", None),
+        sandbox_name=getattr(args, "sandbox_name", None),
         ephemeral=getattr(args, "ephemeral", False),
         recreate=getattr(args, "recreate", False),
     )
@@ -163,8 +202,9 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     """Full workflow: generate plan in read-only sandbox, then prompt to apply on host."""
-    src = Path(args.source).resolve()
-    dst = Path(args.dest).resolve() if args.dest else resolve_default_dest(src)
+    storage = resolve_storage_config()
+    src = _resolve_source_path(args.source, storage)
+    dst = Path(args.dest).resolve() if args.dest else None
     out = Path(args.out or (Path.cwd() / "out")).resolve()
 
     ret, plan_file = run_sandbox_planner(
@@ -180,7 +220,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
-        sandbox_name=getattr(args, "sandbox_name", DEFAULT_SANDBOX_NAME),
+        shared_auth=False if getattr(args, "no_shared_auth", False) else None,
+        mount_root=getattr(args, "mount_root", None),
+        sandbox_name=getattr(args, "sandbox_name", None),
         ephemeral=getattr(args, "ephemeral", False),
         recreate=getattr(args, "recreate", False),
     )
@@ -246,8 +288,9 @@ def main(argv: list[str] | None = None) -> int:
 
     # Common arguments helper
     def add_planning_args(p: argparse.ArgumentParser):
-        p.add_argument("source", help="Path to input media directory (mounted read-only)")
-        p.add_argument("--dest", "-d", help="Target library destination directory on host")
+        p.add_argument("source", help="Target media path (absolute or relative to MEDIA_ROOT from .env, e.g. Downloads/Show or Media/TV/Show)")
+        p.add_argument("--mount-root", help="Override persistent read-only root mounted at /media/input:ro (defaults to MEDIA_ROOT from .env, or source)")
+        p.add_argument("--dest", "-d", help="Target library destination directory on host (defaults to MEDIA_DIR from .env)")
         p.add_argument("--out", "-o", default="./out", help="Output directory for generated plan (default: ./out)")
         p.add_argument("--mode", "-m", choices=["link", "remux", "compress", "full"], default="link", help="Operating mode (default: link)")
         p.add_argument("--quality", "-q", type=int, default=None, help="Transcode target quality (global_quality/QP/CRF; default: 85 for av1_vaapi, 28 otherwise)")
@@ -259,9 +302,10 @@ def main(argv: list[str] | None = None) -> int:
             codec_help="Audio codec for compress/full modes: 'opus' (default), 'aac', or 'copy' (default for link/remux)",
         )
         p.add_argument("--image", help="Docker image for sandbox planner (default: auto-detected)")
-        p.add_argument("--sandbox-name", default=DEFAULT_SANDBOX_NAME, help=f"Persistent SBX sandbox name (default: {DEFAULT_SANDBOX_NAME})")
+        p.add_argument("--sandbox-name", default=None, help=f"Persistent SBX sandbox name (defaults to SANDBOX_NAME from .env, or {DEFAULT_SANDBOX_NAME})")
         p.add_argument("--recreate", action="store_true", help="Recreate the persistent sandbox from scratch")
         p.add_argument("--ephemeral", action="store_true", help="Use legacy one-shot --rm sandbox instead of persistent mode")
+        p.add_argument("--no-shared-auth", action="store_true", help="Do not attach antigravity-shared-kit (keep Google auth/settings isolated)")
         p.add_argument("--headless", action="store_true", help="Run planning non-interactively and exit automatically")
         p.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
 

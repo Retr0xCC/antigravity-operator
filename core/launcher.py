@@ -15,13 +15,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from core.config import DEFAULT_SANDBOX_NAME, resolve_storage_config
 from core.gpu import detect_gpu
 
 
 DEFAULT_BASE_AGENT = "shell"
-DEFAULT_SANDBOX_NAME = "media-operator"
 DEFAULT_BASE_KIT = "ghcr.io/retr0xcc/antigravity-kit:latest"
 DEFAULT_MIXIN_KIT = "ghcr.io/retr0xcc/media-operator-kit:latest"
+DEFAULT_SHARED_AUTH_KIT = "ghcr.io/retr0xcc/antigravity-shared-kit:latest"
 DEFAULT_MEDIA_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:media"
 DEFAULT_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:media"
 FALLBACK_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:latest"
@@ -156,29 +157,18 @@ def write_host_profile(target_dir: Path, profile: dict) -> Path:
 
 
 def resolve_base_kit_path() -> str:
-    """Find local base antigravity kit directory or fallback to remote OCI reference."""
-    repo_root = Path(__file__).resolve().parent.parent
-    neighbor_base = repo_root.parent / "antigravity-sbx-patched" / "kits" / "antigravity"
-    if neighbor_base.is_dir() and (neighbor_base / "spec.yaml").is_file():
-        return str(neighbor_base.resolve())
+    """Return remote OCI reference for the base antigravity kit."""
     return DEFAULT_BASE_KIT
 
 
 def resolve_kit_path() -> str:
-    """Find local media-operator mixin kit directory or fallback to remote OCI reference."""
-    repo_root = Path(__file__).resolve().parent.parent
-
-    # 1. Check neighbor antigravity-sbx-patched
-    neighbor_kit = repo_root.parent / "antigravity-sbx-patched" / "kits" / "media-operator"
-    if neighbor_kit.is_dir() and (neighbor_kit / "spec.yaml").is_file():
-        return str(neighbor_kit.resolve())
-
-    # 2. Check local fallback if present
-    local_kit = repo_root / "kits" / "media-operator"
-    if local_kit.is_dir() and (local_kit / "spec.yaml").is_file():
-        return str(local_kit.resolve())
-
+    """Return remote OCI reference for the media-operator mixin kit."""
     return DEFAULT_MIXIN_KIT
+
+
+def resolve_shared_auth_kit_path() -> str:
+    """Return remote OCI reference for the antigravity-shared mixin kit."""
+    return DEFAULT_SHARED_AUTH_KIT
 
 
 def get_effective_image(custom_image: str | None = None) -> str:
@@ -218,7 +208,10 @@ def run_sandbox_planner(
     custom_image: str | None = None,
     base_kit_ref: str | None = None,
     mixin_kit_ref: str | None = None,
-    sandbox_name: str = DEFAULT_SANDBOX_NAME,
+    shared_auth: bool | None = None,
+    shared_auth_kit_ref: str | None = None,
+    mount_root: Path | str | None = None,
+    sandbox_name: str | None = None,
     ephemeral: bool = False,
     recreate: bool = False,
 ) -> tuple[int, Path | None]:
@@ -236,14 +229,74 @@ def run_sandbox_planner(
     Returns:
         (returncode, plan_json_path or None)
     """
+    storage = resolve_storage_config()
+    eff_sandbox_name = sandbox_name or storage.sandbox_name
+    eff_shared_auth = storage.shared_auth if shared_auth is None else shared_auth
+
     src = Path(source_dir).resolve()
-    dst = Path(dest_dir).resolve() if dest_dir is not None else resolve_default_dest(src)
+    if dest_dir is not None:
+        dst = Path(dest_dir).resolve()
+    elif storage.media_dir is not None and storage.media_root is not None:
+        try:
+            src.relative_to(storage.media_root)
+            dst = storage.media_dir
+        except ValueError:
+            dst = resolve_default_dest(src)
+    else:
+        dst = resolve_default_dest(src)
+
     out = Path(out_dir).resolve()
     workspace = out.parent / "workspace"
+
+    explicit_mount_root = mount_root is not None
+    if explicit_mount_root:
+        eff_mount_root = Path(mount_root).resolve()
+    elif storage.media_root is not None:
+        try:
+            src.relative_to(storage.media_root)
+            eff_mount_root = storage.media_root
+        except ValueError:
+            print(
+                f"[!] Warning: source ({src}) is outside MEDIA_ROOT ({storage.media_root}); "
+                "mounting source directly.",
+                file=sys.stderr,
+            )
+            eff_mount_root = src
+    else:
+        eff_mount_root = src
 
     if not src.exists():
         print(f"[-] Source directory does not exist: {src}", file=sys.stderr)
         return 1, None
+    if not eff_mount_root.exists():
+        print(f"[-] Mount root does not exist: {eff_mount_root}", file=sys.stderr)
+        return 1, None
+
+    try:
+        rel_target = src.relative_to(eff_mount_root)
+    except ValueError:
+        print(
+            f"[-] Source directory ({src}) must be inside --mount-root ({eff_mount_root}).",
+            file=sys.stderr,
+        )
+        return 1, None
+
+    def _sandbox_subpath(host_path: Path | None) -> str | None:
+        if host_path is None:
+            return None
+        try:
+            rel = host_path.resolve().relative_to(eff_mount_root)
+        except ValueError:
+            return None
+        return f"/media/input/{rel.as_posix()}" if rel != Path(".") else "/media/input"
+
+    sandbox_input_path = (
+        f"/media/input/{rel_target.as_posix()}" if rel_target != Path(".") else "/media/input"
+    )
+    eff_downloads_dir = storage.downloads_dir or (eff_mount_root / "Downloads")
+    eff_media_dir = storage.media_dir or (eff_mount_root / "Media")
+    sandbox_downloads_path = _sandbox_subpath(eff_downloads_dir)
+    sandbox_media_path = _sandbox_subpath(eff_media_dir)
 
     out.mkdir(parents=True, exist_ok=True)
     workspace.mkdir(parents=True, exist_ok=True)
@@ -261,14 +314,21 @@ def run_sandbox_planner(
         audio_bitrate=audio_bitrate,
         audio_channels=audio_channels,
     )
+    profile["host_mount_root"] = str(eff_mount_root)
+    profile["host_downloads_dir"] = str(eff_downloads_dir)
+    profile["host_media_dir"] = str(eff_media_dir)
+    profile["sandbox_input_path"] = sandbox_input_path
+    profile["sandbox_downloads_path"] = sandbox_downloads_path
+    profile["sandbox_media_path"] = sandbox_media_path
     profile["jobs_dir"] = str(jobs_root)
-    profile["sandbox_name"] = sandbox_name
+    profile["sandbox_name"] = eff_sandbox_name
     write_host_profile(out, profile)
     write_host_profile(workspace, profile)
 
     # 2. Resolve Kits and copy AGENTS.md instructions
     eff_base_agent = base_kit_ref or DEFAULT_BASE_AGENT
     eff_mixin_kit = mixin_kit_ref or resolve_kit_path()
+    eff_shared_kit = (shared_auth_kit_ref or resolve_shared_auth_kit_path()) if eff_shared_auth else None
     eff_image = get_effective_image(custom_image)
 
     # Use master AGENTS.md from operator repo if present, else fallback to kit
@@ -289,7 +349,7 @@ def run_sandbox_planner(
         return 1, None
 
     initial_prompt = (
-        "Inspect all files in /media/input and generate /media/output/plan.json, "
+        f"Inspect all files in {sandbox_input_path} and generate /media/output/plan.json, "
         "/media/output/summary.md, and /media/output/apply.sh strictly according to "
         "/media/output/host_profile.json and your AGENTS.md instructions.\n\n"
         "MANDATORY REQUIREMENT: You MUST perform a Web Search on IMDb (site:imdb.com) to find "
@@ -303,7 +363,8 @@ def run_sandbox_planner(
     print("=" * 72)
     print("  Antigravity Media Operator: Read-Only Planning Sandbox (SBX)")
     print("=" * 72)
-    print(f"  Source (Read-Only): {src}")
+    print(f"  Mount Root (RO):    {eff_mount_root} -> /media/input:ro")
+    print(f"  Target Source:      {src} ({sandbox_input_path})")
     print(f"  Target Destination: {dst}")
     print(f"  Workspace Dir:      {workspace}")
     print(f"  Plan Output Dir:    {out}")
@@ -314,9 +375,10 @@ def run_sandbox_planner(
         print(f"  Audio Compression:  {profile['audio_codec'].upper()} ({br_note}{ch_note})")
     print(f"  Host GPU:           {profile['gpu']['name']} ({profile['gpu']['backend'].upper()})")
     print(f"  Sandbox Runner:     {'Docker Sandboxes (sbx)' if sbx_bin else 'Docker Engine (fallback)'}")
-    print(f"  Sandbox Name:       {sandbox_name} ({'ephemeral' if ephemeral else 'persistent'})")
+    print(f"  Sandbox Name:       {eff_sandbox_name} ({'ephemeral' if ephemeral else 'persistent'})")
     print(f"  Base Agent:         {eff_base_agent}")
     print(f"  Mixin Kit:          {eff_mixin_kit}")
+    print(f"  Shared Auth Kit:    {eff_shared_kit or 'disabled (--no-shared-auth)'}")
     print(f"  Job Queue Dir:      {jobs_root}")
     print(f"  Execution Mode:     {'Headless (Auto-exit)' if headless else 'Interactive TUI'}")
     print("=" * 72 + "\n")
@@ -325,17 +387,19 @@ def run_sandbox_planner(
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
         if ephemeral:
             subprocess.run(
-                [sbx_bin, "rm", "-f", sandbox_name],
+                [sbx_bin, "rm", "-f", eff_sandbox_name],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
             cmd = [
                 sbx_bin, "run",
                 "--rm",
-                "--name", sandbox_name,
+                "--name", eff_sandbox_name,
                 "--template", eff_image,
                 "--kit", eff_mixin_kit,
             ]
+            if eff_shared_kit:
+                cmd.extend(["--kit", eff_shared_kit])
             for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
                 if os.environ.get(key):
                     cmd.extend(["-e", key])
@@ -343,7 +407,7 @@ def run_sandbox_planner(
                 eff_base_agent,
                 str(workspace),
                 f"{out}:/media/output",
-                f"{src}:/media/input:ro",
+                f"{eff_mount_root}:/media/input:ro",
                 "--",
             ])
             if eff_base_agent == "shell":
@@ -352,20 +416,22 @@ def run_sandbox_planner(
             else:
                 cmd.extend(["--dangerously-skip-permissions", prompt_flag])
         else:
-            existing_status = get_sandbox_status(sbx_bin, sandbox_name)
+            existing_status = get_sandbox_status(sbx_bin, eff_sandbox_name)
             if recreate and existing_status is not None:
-                print(f"[*] Recreating persistent sandbox '{sandbox_name}'...")
-                subprocess.run([sbx_bin, "rm", "-f", sandbox_name], check=False)
+                print(f"[*] Recreating persistent sandbox '{eff_sandbox_name}'...")
+                subprocess.run([sbx_bin, "rm", "-f", eff_sandbox_name], check=False)
                 existing_status = None
 
             if existing_status is None:
-                print(f"[*] Creating persistent sandbox '{sandbox_name}'...")
+                print(f"[*] Creating persistent sandbox '{eff_sandbox_name}'...")
                 create_cmd = [
                     sbx_bin, "create",
-                    "--name", sandbox_name,
+                    "--name", eff_sandbox_name,
                     "--template", eff_image,
                     "--kit", eff_mixin_kit,
                 ]
+                if eff_shared_kit:
+                    create_cmd.extend(["--kit", eff_shared_kit])
                 for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
                     if os.environ.get(key):
                         create_cmd.extend(["-e", key])
@@ -373,17 +439,17 @@ def run_sandbox_planner(
                     eff_base_agent,
                     str(workspace),
                     f"{out}:/media/output",
-                    f"{src}:/media/input:ro",
+                    f"{eff_mount_root}:/media/input:ro",
                 ])
                 c_res = subprocess.run(create_cmd)
                 if c_res.returncode != 0:
                     return c_res.returncode, None
                 existing_status = "stopped"
             else:
-                print(f"[*] Reusing persistent sandbox '{sandbox_name}' (status: {existing_status})")
+                print(f"[*] Reusing persistent sandbox '{eff_sandbox_name}' (status: {existing_status})")
 
             if "running" not in existing_status:
-                s_res = subprocess.run([sbx_bin, "start", sandbox_name])
+                s_res = subprocess.run([sbx_bin, "start", eff_sandbox_name])
                 if s_res.returncode != 0:
                     return s_res.returncode, None
 
@@ -392,7 +458,7 @@ def run_sandbox_planner(
                 cmd.append("-it")
             elif not headless:
                 cmd.append("-i")
-            cmd.extend([sandbox_name, "agy", "--dangerously-skip-permissions", prompt_flag])
+            cmd.extend([eff_sandbox_name, "agy", "--dangerously-skip-permissions", prompt_flag])
     else:
         # Fallback to direct Docker if sbx is not installed
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
@@ -401,7 +467,7 @@ def run_sandbox_planner(
             "--rm",
             "--name", "agy-media-planner",
             "-w", "/media/output",
-            "-v", f"{src}:/media/input:ro",
+            "-v", f"{eff_mount_root}:/media/input:ro",
             "-v", f"{out}:/media/output:rw",
         ]
 

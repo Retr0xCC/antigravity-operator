@@ -101,23 +101,8 @@ class TestHostCompatibility(unittest.TestCase):
         self.assertGreaterEqual(len(errs), 2)
 
     def test_kit_resolution_and_spec(self):
-        """Verify media-operator kit resolution (local directory or remote OCI reference)."""
-        kit_path_str = resolve_kit_path()
-        kit_path = Path(kit_path_str)
-
-        if kit_path.is_dir():
-            self.assertTrue((kit_path / "spec.yaml").is_file(), "spec.yaml must be present in kit")
-            self.assertTrue((kit_path / "AGENTS.md").is_file(), "AGENTS.md must be present in kit")
-            self.assertTrue((kit_path / "Dockerfile").is_file(), "Dockerfile must be present in kit")
-
-            spec_content = (kit_path / "spec.yaml").read_text()
-            self.assertIn("kind: mixin", spec_content)
-            self.assertIn("displayName: Media Pipeline & Library Operator", spec_content)
-            self.assertNotIn("name: media-operator", spec_content, "schemaVersion 3 mixin descriptors do not have a 'name' field")
-            self.assertNotIn("imdb-api.com", spec_content, "imdb-api.com should be removed")
-            self.assertIn("api.themoviedb.org", spec_content)
-        else:
-            self.assertEqual(kit_path_str, "ghcr.io/retr0xcc/media-operator-kit:latest")
+        """Verify media-operator kit resolves to the remote GHCR OCI reference."""
+        self.assertEqual(resolve_kit_path(), "ghcr.io/retr0xcc/media-operator-kit:latest")
 
         # Verify operator master AGENTS.md
         master_agents = Path(__file__).resolve().parent.parent / "core" / "AGENTS.md"
@@ -797,6 +782,195 @@ class TestHostCompatibility(unittest.TestCase):
         with patch("core.launcher.subprocess.run", return_value=fake):
             self.assertEqual(get_sandbox_status("sbx", "media-operator"), "stopped")
             self.assertIsNone(get_sandbox_status("sbx", "nonexistent"))
+
+    def test_shared_auth_kit_attached_by_default_and_toggleable(self):
+        """run_sandbox_planner attaches antigravity-shared-kit by default and honors shared_auth=False."""
+        from core.launcher import resolve_shared_auth_kit_path, run_sandbox_planner
+
+        shared_ref = resolve_shared_auth_kit_path()
+        self.assertEqual(shared_ref, "ghcr.io/retr0xcc/antigravity-shared-kit:latest")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "Downloads" / "Show"
+            out = root / "out"
+            src.mkdir(parents=True)
+
+            recorded = []
+
+            def fake_run(cmd, **kwargs):
+                recorded.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("core.launcher.shutil.which", side_effect=lambda n: "/usr/bin/sbx" if n == "sbx" else None), \
+                 patch("core.launcher.get_sandbox_status", return_value=None), \
+                 patch("core.launcher.subprocess.run", side_effect=fake_run):
+                run_sandbox_planner(
+                    source_dir=src,
+                    dest_dir=root / "Media",
+                    out_dir=out,
+                    headless=True,
+                    shared_auth=True,
+                )
+            create_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "create"])
+            self.assertIn(shared_ref, create_cmd)
+
+            recorded.clear()
+            with patch("core.launcher.shutil.which", side_effect=lambda n: "/usr/bin/sbx" if n == "sbx" else None), \
+                 patch("core.launcher.get_sandbox_status", return_value=None), \
+                 patch("core.launcher.subprocess.run", side_effect=fake_run):
+                run_sandbox_planner(
+                    source_dir=src,
+                    dest_dir=root / "Media",
+                    out_dir=out,
+                    headless=True,
+                    shared_auth=False,
+                )
+            create_cmd_off = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "create"])
+            self.assertNotIn(shared_ref, create_cmd_off)
+
+            recorded.clear()
+            with patch("core.launcher.shutil.which", side_effect=lambda n: "/usr/bin/sbx" if n == "sbx" else None), \
+                 patch("core.launcher.subprocess.run", side_effect=fake_run):
+                run_sandbox_planner(
+                    source_dir=src,
+                    dest_dir=root / "Media",
+                    out_dir=out,
+                    headless=True,
+                    ephemeral=True,
+                    shared_auth=True,
+                )
+            run_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "run"])
+            self.assertIn(shared_ref, run_cmd)
+
+    def test_mount_root_scopes_prompt_and_watcher_translation(self):
+        """mount_root mounts the shared disk root RO while scoping prompt and watcher paths to source."""
+        from core.launcher import run_sandbox_planner
+        from core.watcher import _load_host_profile_roots, _translate_sandbox_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            disk = root / "hdd"
+            show = disk / "Media" / "TV" / "Show (2025)"
+            dest = disk / "Media" / "TV"
+            out = root / "out"
+            outside = root / "outside"
+            show.mkdir(parents=True)
+            outside.mkdir(parents=True)
+
+            recorded = []
+
+            def fake_run(cmd, **kwargs):
+                recorded.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with patch("core.launcher.shutil.which", side_effect=lambda n: "/usr/bin/sbx" if n == "sbx" else None), \
+                 patch("core.launcher.get_sandbox_status", return_value=None), \
+                 patch("core.launcher.subprocess.run", side_effect=fake_run):
+                run_sandbox_planner(
+                    source_dir=show,
+                    dest_dir=dest,
+                    out_dir=out,
+                    mount_root=disk,
+                    headless=True,
+                )
+
+            create_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "create"])
+            exec_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "exec"])
+            self.assertIn(f"{disk}:/media/input:ro", create_cmd)
+            self.assertTrue(any("/media/input/Media/TV/Show (2025)" in a for a in exec_cmd))
+
+            profile = json.loads((out / "host_profile.json").read_text(encoding="utf-8"))
+            self.assertEqual(profile["host_mount_root"], str(disk))
+            self.assertEqual(profile["sandbox_input_path"], "/media/input/Media/TV/Show (2025)")
+
+            in_roots, out_roots, tx_root = _load_host_profile_roots(root / "workspace")
+            self.assertEqual(in_roots, [show])
+            self.assertEqual(out_roots, [dest])
+            self.assertEqual(
+                _translate_sandbox_path("/media/input/Media/TV/Show (2025)/ep01.mkv", tx_root),
+                str(show / "ep01.mkv"),
+            )
+
+            # Reject source outside --mount-root
+            rc, plan = run_sandbox_planner(
+                source_dir=outside,
+                dest_dir=dest,
+                out_dir=out,
+                mount_root=disk,
+                headless=True,
+            )
+            self.assertEqual(rc, 1)
+            self.assertIsNone(plan)
+
+    def test_storage_config_from_dotenv_and_adaptive_mount(self):
+        """resolve_storage_config loads MEDIA_ROOT, Downloads/, Media/, and launcher adapts automatically."""
+        from core.config import resolve_storage_config
+        from core.launcher import run_sandbox_planner
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            fake_repo = root / "repo"
+            disk = root / "disk"
+            dl = disk / "Downloads"
+            md = disk / "Media"
+            show = dl / "Show"
+            out = root / "out"
+            fake_repo.mkdir()
+            show.mkdir(parents=True)
+            md.mkdir(parents=True)
+
+            (fake_repo / ".env").write_text(
+                f'MEDIA_ROOT="{disk}"\nSANDBOX_NAME=custom-op\nSHARED_AUTH=false\n',
+                encoding="utf-8",
+            )
+            saved = {k: os.environ.pop(k, None) for k in ("MEDIA_ROOT", "DOWNLOADS_DIR", "MEDIA_DIR", "SANDBOX_NAME", "SHARED_AUTH")}
+            try:
+                cfg = resolve_storage_config(fake_repo)
+                self.assertTrue(cfg.env_exists)
+                self.assertEqual(cfg.media_root, disk)
+                self.assertEqual(cfg.downloads_dir, dl)
+                self.assertEqual(cfg.media_dir, md)
+                self.assertEqual(cfg.sandbox_name, "custom-op")
+                self.assertFalse(cfg.shared_auth)
+                self.assertEqual(cfg.validate(), [])
+
+                recorded = []
+
+                def fake_run(cmd, **kwargs):
+                    recorded.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with patch("core.launcher.shutil.which", side_effect=lambda n: "/usr/bin/sbx" if n == "sbx" else None), \
+                     patch("core.launcher.get_sandbox_status", return_value=None), \
+                     patch("core.launcher.resolve_storage_config", return_value=cfg), \
+                     patch("core.launcher.subprocess.run", side_effect=fake_run):
+                    run_sandbox_planner(
+                        source_dir=show,
+                        dest_dir=None,
+                        out_dir=out,
+                        headless=True,
+                    )
+
+                create_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "create"])
+                self.assertIn("custom-op", create_cmd)
+                self.assertIn(f"{disk}:/media/input:ro", create_cmd)
+                self.assertNotIn("ghcr.io/retr0xcc/antigravity-shared-kit:latest", create_cmd)
+
+                profile = json.loads((out / "host_profile.json").read_text(encoding="utf-8"))
+                self.assertEqual(profile["host_mount_root"], str(disk))
+                self.assertEqual(profile["host_downloads_dir"], str(dl))
+                self.assertEqual(profile["host_media_dir"], str(md))
+                self.assertEqual(profile["host_output_path"], str(md))
+                self.assertEqual(profile["sandbox_downloads_path"], "/media/input/Downloads")
+                self.assertEqual(profile["sandbox_media_path"], "/media/input/Media")
+                self.assertEqual(profile["sandbox_input_path"], "/media/input/Downloads/Show")
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

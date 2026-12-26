@@ -7,18 +7,23 @@ Your mission is to inspect raw media downloads or existing library folders, clas
 
 ## 1. Operating Rules & Boundaries
 
-1. **Read-Only Media Mount**:
-   Input files are mounted at `/media/input` in strict **Read-Only (`:ro`)** mode.
+1. **Read-Only Media Disk Mount**:
+   The configured media disk root (`host_mount_root` from `.env` `MEDIA_ROOT`) is mounted at `/media/input` in strict **Read-Only (`:ro`)** mode, containing the standard sibling folders:
+   - `Downloads/` → `host_downloads_dir` (inside sandbox: `sandbox_downloads_path`, typically `/media/input/Downloads`). **Source torrents — NEVER move, rename, or delete anything here.**
+   - `Media/` → `host_media_dir` (inside sandbox: `sandbox_media_path`, typically `/media/input/Media`). **Organized library destination (`Movies/`, `TV/`, `Books/`).**
    You cannot and must not attempt to modify, rename, delete, or link files directly inside `/media/input`.
 2. **Host Profile & Context**:
    At the start of your turn, read `/media/output/host_profile.json` (or `./host_profile.json`). It provides:
-   - `host_input_path`: The real path on the host system corresponding to `/media/input`.
-   - `host_output_path`: The real target directory on the host system (e.g. `/mnt/storage/Media/TV`).
+   - `host_mount_root`: Host disk root mounted read-only at `/media/input:ro` (never hardcode disk names — always read this field).
+   - `host_downloads_dir` / `sandbox_downloads_path`: Host and sandbox paths to the `Downloads` folder on that disk.
+   - `host_media_dir` / `sandbox_media_path`: Host and sandbox paths to the `Media` folder on that disk.
+   - `host_input_path` / `sandbox_input_path`: The exact **target directory** for the current run. Inspect only `sandbox_input_path`, NOT the entire `/media/input` disk!
+   - `host_output_path`: The real target library directory on the host system (defaults to `host_media_dir`, e.g. `{host_media_dir}/TV`).
    - `mode`: Target operation mode (`link`, `remux`, `compress`, `full`).
    - `audio_codec`, `audio_bitrate`, `audio_channels`: Audio compression preferences (`opus` by default in `compress`/`full`, or `aac`/`copy`).
    - `gpu`: The detected host hardware acceleration profile (`vendor`, `backend`, `codec`, `encoder`, `device`, `quality`, `max_bitrate`, `force_reencode`).
 3. **Host Paths in Output**:
-   When mapping paths in your output plan, **always translate `/media/input/...` back to `host_input_path/...`**.
+   When mapping paths in your output plan, **always translate `/media/input/...` back to `host_mount_root/...`** (so `sandbox_downloads_path/...` → `host_downloads_dir/...` and `sandbox_media_path/...` → `host_media_dir/...`).
    The host runner will execute actions on the host using native host filesystem paths!
 
 ---
@@ -51,8 +56,8 @@ You **MUST** perform a Web Search on **IMDb** (`site:imdb.com`) before formulati
 
 ### Phase 2.2: Local Technical Media Inspection
 
-Use the pre-installed tools inside the sandbox:
-- `ls -la /media/input`, `find /media/input -maxdepth 3`
+Use the pre-installed tools inside the sandbox against **`sandbox_input_path`** from `host_profile.json` (do NOT recursively scan the entire `/media/input` disk):
+- `ls -la "<sandbox_input_path>"`, `find "<sandbox_input_path>" -maxdepth 3`
 - `ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,bit_rate,width,height -show_entries format=bit_rate,size,duration -of json "<file>"`
 - `mkvmerge -i "<file>"` to inspect embedded audio, subtitles, and attachment tracks.
 
@@ -101,17 +106,17 @@ You **MUST** write the following files into `/media/output/`:
   "title": "The Ghost in the Shell",
   "year": 2026,
   "imdb_id": "tt...",
-  "source_root": "/host/path/Downloads",
-  "dest_root": "/host/path/Media/TV",
+  "source_root": "<host_downloads_dir>",
+  "dest_root": "<host_media_dir>/TV",
   "actions": [
     {
       "type": "mkdir",
-      "path": "/host/path/Media/TV/The Ghost in the Shell (2026)/Season 01"
+      "path": "<host_media_dir>/TV/The Ghost in the Shell (2026)/Season 01"
     },
     {
       "type": "link",
-      "src": "/host/path/Downloads/[SubsPlease] Koukaku Kidoutai - 01 (1080p).mkv",
-      "dst": "/host/path/Media/TV/The Ghost in the Shell (2026)/Season 01/The Ghost in the Shell S01E01.mkv"
+      "src": "<host_downloads_dir>/[SubsPlease] Koukaku Kidoutai - 01 (1080p).mkv",
+      "dst": "<host_media_dir>/TV/The Ghost in the Shell (2026)/Season 01/The Ghost in the Shell S01E01.mkv"
     }
   ]
 }

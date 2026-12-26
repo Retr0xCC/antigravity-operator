@@ -12,3 +12,6 @@ out/
 workspace/
 .sbx/
 
+# Local storage configuration
+.env
+

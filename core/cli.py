@@ -10,8 +10,14 @@ import sys
 from pathlib import Path
 
 from core.gpu import detect_gpu
-from core.launcher import resolve_default_dest, resolve_kit_path, run_sandbox_planner
-from core.plan import execute_plan, load_plan, validate_plan, PlanError
+from core.launcher import (
+    DEFAULT_SANDBOX_NAME,
+    resolve_default_dest,
+    resolve_kit_path,
+    run_sandbox_planner,
+)
+from core.plan import execute_plan, load_plan, undo_journal, validate_plan, PlanError
+from core.watcher import watch_jobs
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -87,6 +93,9 @@ def cmd_plan(args: argparse.Namespace) -> int:
         audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
+        sandbox_name=getattr(args, "sandbox_name", DEFAULT_SANDBOX_NAME),
+        ephemeral=getattr(args, "ephemeral", False),
+        recreate=getattr(args, "recreate", False),
     )
 
     if plan_file and plan_file.is_file():
@@ -97,6 +106,32 @@ def cmd_plan(args: argparse.Namespace) -> int:
         return ret
     else:
         print("[-] Sandbox finished, but no plan.json was generated.", file=sys.stderr)
+        return 1
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Run the declarative host job watcher for persistent SBX sandboxes."""
+    ws = Path(args.workspace or (Path.cwd() / "workspace")).resolve()
+    jobs_dir = Path(args.jobs_dir).resolve() if args.jobs_dir else None
+    return watch_jobs(
+        workspace_dir=ws,
+        jobs_dir=jobs_dir,
+        allow_input=args.allow_input or None,
+        allow_output=args.allow_output or None,
+        interval=args.interval,
+        dry_run=args.dry_run,
+        once=args.once,
+    )
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    """Undo mutations recorded in a journal.json file."""
+    journal_file = Path(args.journal_file).resolve()
+    try:
+        ok = undo_journal(journal_file, dry_run=args.dry_run)
+        return 0 if ok else 1
+    except PlanError as e:
+        print(f"[-] Undo error: {e}", file=sys.stderr)
         return 1
 
 
@@ -145,6 +180,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         audio_channels=args.audio_channels,
         headless=getattr(args, "headless", False),
         custom_image=getattr(args, "image", None),
+        sandbox_name=getattr(args, "sandbox_name", DEFAULT_SANDBOX_NAME),
+        ephemeral=getattr(args, "ephemeral", False),
+        recreate=getattr(args, "recreate", False),
     )
 
     if ret != 0 or not plan_file or not plan_file.is_file():
@@ -221,6 +259,9 @@ def main(argv: list[str] | None = None) -> int:
             codec_help="Audio codec for compress/full modes: 'opus' (default), 'aac', or 'copy' (default for link/remux)",
         )
         p.add_argument("--image", help="Docker image for sandbox planner (default: auto-detected)")
+        p.add_argument("--sandbox-name", default=DEFAULT_SANDBOX_NAME, help=f"Persistent SBX sandbox name (default: {DEFAULT_SANDBOX_NAME})")
+        p.add_argument("--recreate", action="store_true", help="Recreate the persistent sandbox from scratch")
+        p.add_argument("--ephemeral", action="store_true", help="Use legacy one-shot --rm sandbox instead of persistent mode")
         p.add_argument("--headless", action="store_true", help="Run planning non-interactively and exit automatically")
         p.add_argument("--dry-run", action="store_true", help="Simulate execution without modifying files")
 
@@ -243,6 +284,21 @@ def main(argv: list[str] | None = None) -> int:
     add_planning_args(p_run)
     p_run.add_argument("-y", "--yes", action="store_true", help="Automatically apply plan without interactive confirmation")
 
+    # Subcommand: watch
+    p_watch = subparsers.add_parser("watch", help="Watch workspace/jobs/pending for declarative host GPU jobs")
+    p_watch.add_argument("--workspace", "-w", default="./workspace", help="Shared sandbox workspace dir (default: ./workspace)")
+    p_watch.add_argument("--jobs-dir", help="Override jobs directory (default: <workspace>/jobs)")
+    p_watch.add_argument("--allow-input", action="append", default=[], help="Allowed input root (repeatable; defaults to host_profile.json)")
+    p_watch.add_argument("--allow-output", action="append", default=[], help="Allowed output root (repeatable; defaults to host_profile.json)")
+    p_watch.add_argument("--interval", type=float, default=1.0, help="Polling interval in seconds (default: 1.0)")
+    p_watch.add_argument("--dry-run", action="store_true", help="Simulate jobs without modifying files")
+    p_watch.add_argument("--once", action="store_true", help="Process pending jobs once and exit")
+
+    # Subcommand: undo
+    p_undo = subparsers.add_parser("undo", help="Revert changes recorded in a journal.json file")
+    p_undo.add_argument("journal_file", help="Path to journal.json")
+    p_undo.add_argument("--dry-run", action="store_true", help="Preview undo operations without modifying files")
+
     args = parser.parse_args(argv)
 
     if not args.subcommand:
@@ -257,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_apply(args)
     elif args.subcommand == "run":
         return cmd_run(args)
+    elif args.subcommand == "watch":
+        return cmd_watch(args)
+    elif args.subcommand == "undo":
+        return cmd_undo(args)
 
     return 0
 

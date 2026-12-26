@@ -139,3 +139,13 @@ When generating `apply.sh` for `transcode` (`compress` / `full`) actions, you **
 4. **Batch Resilience:**
    - Never let one failed episode abort the entire batch under `set -euo pipefail`: catch per-file failures, clean up temporary files, count failures, and exit non-zero only at the end if any file failed.
    - Skip corrupt/truncated files (missing or zero `duration`) with a warning rather than overwriting them.
+
+---
+
+## 5. Persistent Host Job Queue (`jobs/pending` → `jobs/done`)
+
+Because SBX microVMs have no GPU passthrough, when `bin/operate watch` is running on the host you can submit declarative JSON jobs directly into `./jobs/pending/<id>.json` and read results from `./jobs/done/<id>.json` (`status`, `logs`, `errors`, `journal`, `probe`):
+
+- **Allowed job types (no shell commands):** `probe`, `verify`, `link`, `remux`, `transcode`, `plan`.
+- **Fast iteration tip:** for `compress`/`full`, submit a test `transcode` job with `"sample_seconds": 30` and a separate output path (`src != dst`) to inspect codec/audio/subtitle layout before running the full season.
+- **Integrity & rollback:** the host worker enforces allowed input/output roots, runs `ffprobe` post-checks (stream counts + duration tolerance), saves backups in `jobs/journals/.trash/`, and writes a reversible `journal.json` (`bin/operate undo <journal>`).

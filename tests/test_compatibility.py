@@ -192,6 +192,8 @@ class TestHostCompatibility(unittest.TestCase):
             captured_cmds = []
 
             def fake_run(cmd, **kwargs):
+                if "ffprobe" in str(cmd[0]):
+                    return subprocess.CompletedProcess(cmd, 0, '{"streams":[]}', "")
                 captured_cmds.append(cmd)
                 tmp_out = Path(cmd[-1])
                 # Write a larger output file to trigger [ROLLBACK]
@@ -271,6 +273,8 @@ class TestHostCompatibility(unittest.TestCase):
 
             # 1. Rollback: bloated output keeps existing hardlink intact
             def fake_run_bloated(cmd, **kwargs):
+                if "ffprobe" in str(cmd[0]):
+                    return subprocess.CompletedProcess(cmd, 0, '{"streams":[]}', "")
                 Path(cmd[-1]).write_bytes(b"LARGER_" * 400)
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -292,6 +296,8 @@ class TestHostCompatibility(unittest.TestCase):
             # 2. Commit: smaller output unlinks dst first and keeps src inode untouched
             small_bytes = b"COMPRESSED_AV1"
             def fake_run_smaller(cmd, **kwargs):
+                if "ffprobe" in str(cmd[0]):
+                    return subprocess.CompletedProcess(cmd, 0, '{"streams":[]}', "")
                 Path(cmd[-1]).write_bytes(small_bytes)
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -323,6 +329,8 @@ class TestHostCompatibility(unittest.TestCase):
             src.write_bytes(orig_bytes)
 
             def fake_run_empty(cmd, **kwargs):
+                if "ffprobe" in str(cmd[0]):
+                    return subprocess.CompletedProcess(cmd, 0, '{"streams":[]}', "")
                 Path(cmd[-1]).write_bytes(b"")
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -339,6 +347,8 @@ class TestHostCompatibility(unittest.TestCase):
             self.assertFalse(src.with_suffix(".transcoding.tmp.mkv").exists())
 
             def fake_run_larger(cmd, **kwargs):
+                if "ffprobe" in str(cmd[0]):
+                    return subprocess.CompletedProcess(cmd, 0, '{"streams":[]}', "")
                 Path(cmd[-1]).write_bytes(b"TOO_BIG_" * 200)
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
@@ -436,6 +446,8 @@ class TestHostCompatibility(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with patch("core.plan._probe_audio_streams", return_value=probe_streams), \
+                 patch("core.plan._probe_subtitle_streams", return_value=[]), \
+                 patch("core.plan.verify_media_output", return_value=[]), \
                  patch("core.plan.subprocess.run", side_effect=fake_run):
                 ok = execute_action({
                     "type": "transcode",
@@ -488,6 +500,8 @@ class TestHostCompatibility(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with patch("core.plan._probe_audio_streams", return_value=probe_streams), \
+                 patch("core.plan._probe_subtitle_streams", return_value=[]), \
+                 patch("core.plan.verify_media_output", return_value=[]), \
                  patch("core.plan.subprocess.run", side_effect=fake_run):
                 ok = execute_plan(
                     plan_file,
@@ -643,6 +657,146 @@ class TestHostCompatibility(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("-c:s") + 1], "copy")
                 self.assertEqual(cmd[cmd.index("-c:s:0") + 1], "srt")
                 self.assertNotIn("-c:s:1", cmd)
+
+    def test_verify_media_output_catches_dropped_streams_and_duration(self):
+        """Post-check must flag dropped streams and duration drift (skipping duration for samples)."""
+        from core.plan import verify_media_output
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "src.mkv"
+            dst = Path(tmpdir) / "dst.mkv"
+            src.write_bytes(b"a" * 100)
+            dst.write_bytes(b"b" * 80)
+
+            s_sum = {"duration": 1400.0, "size": 100, "video_count": 1, "audio_count": 2, "subtitle_count": 2}
+            bad_sum = {"duration": 1200.0, "size": 80, "video_count": 1, "audio_count": 1, "subtitle_count": 2}
+            with patch("core.plan.probe_media_summary", side_effect=[s_sum, bad_sum]):
+                errs = verify_media_output(src, dst)
+            self.assertEqual(len(errs), 2)
+            self.assertTrue(any("Audio stream count" in e for e in errs))
+            self.assertTrue(any("Duration mismatch" in e for e in errs))
+
+            sample_sum = {"duration": 30.0, "size": 80, "video_count": 1, "audio_count": 2, "subtitle_count": 2}
+            with patch("core.plan.probe_media_summary", side_effect=[s_sum, sample_sum]):
+                self.assertEqual(verify_media_output(src, dst, is_sample=True), [])
+
+    def test_journal_and_undo_restore_and_cleanup(self):
+        """execute_plan writes journal.json with backups; undo_journal restores overwritten dst."""
+        from core.plan import undo_journal
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src_new = root / "Downloads" / "ep01.mkv"
+            src_new.parent.mkdir(parents=True)
+            src_new.write_bytes(b"NEW_EP01_BYTES")
+
+            new_dir = root / "Media" / "TV" / "Show (2025)" / "Season 01"
+            dst_new = new_dir / "Show S01E01.mkv"
+            existing_dst = root / "Media" / "existing.mkv"
+            existing_dst.parent.mkdir(parents=True)
+            existing_dst.write_bytes(b"OLD_EXISTING_BYTES")
+
+            plan_file = root / "out" / "plan.json"
+            plan_file.parent.mkdir(parents=True)
+            plan_file.write_text(json.dumps({
+                "actions": [
+                    {"type": "mkdir", "path": str(new_dir)},
+                    {"type": "link", "src": str(src_new), "dst": str(dst_new)},
+                    {"type": "link", "src": str(src_new), "dst": str(existing_dst)},
+                ]
+            }))
+
+            self.assertTrue(execute_plan(plan_file))
+            journal = plan_file.parent / "journal.json"
+            self.assertTrue(journal.is_file())
+            self.assertTrue(dst_new.exists())
+            self.assertEqual(existing_dst.read_bytes(), b"NEW_EP01_BYTES")
+
+            self.assertTrue(undo_journal(journal))
+            self.assertFalse(dst_new.exists())
+            self.assertFalse(new_dir.exists())
+            self.assertEqual(existing_dst.read_bytes(), b"OLD_EXISTING_BYTES")
+
+    def test_watch_jobs_security_and_execution(self):
+        """watch_jobs enforces allowed roots, rejects arbitrary types, and executes valid link jobs."""
+        from core.watcher import watch_jobs
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dl = root / "Downloads"
+            media = root / "Media"
+            ws = root / "workspace"
+            dl.mkdir()
+            media.mkdir()
+            (ws / "jobs" / "pending").mkdir(parents=True)
+            (ws / "host_profile.json").write_text(json.dumps({
+                "host_input_path": str(dl),
+                "host_output_path": str(media),
+            }))
+
+            src_ep = dl / "ep01.mkv"
+            src_ep.write_bytes(b"EP01")
+
+            # 1. Valid link using /media/input/... translation
+            (ws / "jobs" / "pending" / "01_ok.json").write_text(json.dumps({
+                "type": "link",
+                "src": "/media/input/ep01.mkv",
+                "dst": str(media / "Show S01E01.mkv"),
+            }))
+            # 2. Disallowed job type
+            (ws / "jobs" / "pending" / "02_bad_type.json").write_text(json.dumps({
+                "type": "shell",
+                "cmd": "rm -rf /",
+            }))
+            # 3. Path traversal outside allowed output
+            (ws / "jobs" / "pending" / "03_escape.json").write_text(json.dumps({
+                "type": "link",
+                "src": "/media/input/ep01.mkv",
+                "dst": str(root / "escape.mkv"),
+            }))
+
+            rc = watch_jobs(ws, once=True)
+            self.assertEqual(rc, 1)  # 2 rejected jobs
+
+            ok_res = json.loads((ws / "jobs" / "done" / "01_ok.json").read_text())
+            self.assertEqual(ok_res["status"], "ok")
+            self.assertTrue((media / "Show S01E01.mkv").exists())
+            self.assertIsNotNone(ok_res["journal"])
+
+            bad_res = json.loads((ws / "jobs" / "done" / "02_bad_type.json").read_text())
+            self.assertEqual(bad_res["status"], "rejected")
+
+            esc_res = json.loads((ws / "jobs" / "done" / "03_escape.json").read_text())
+            self.assertEqual(esc_res["status"], "rejected")
+            self.assertFalse((root / "escape.mkv").exists())
+
+    def test_sample_seconds_refuses_inplace_overwrite(self):
+        """sample_seconds transcode must refuse src == dst so original is never truncated."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = Path(tmpdir) / "ep01.mkv"
+            src.write_bytes(b"FULL_EPISODE")
+            ok = execute_action({
+                "type": "transcode",
+                "src": str(src),
+                "dst": str(src),
+                "sample_seconds": 30,
+            })
+            self.assertFalse(ok)
+            self.assertEqual(src.read_bytes(), b"FULL_EPISODE")
+
+    def test_get_sandbox_status_parses_json(self):
+        """get_sandbox_status detects existing persistent sandbox state from sbx ls --json."""
+        from core.launcher import get_sandbox_status
+
+        fake = subprocess.CompletedProcess(
+            ["sbx", "ls", "--json"],
+            0,
+            json.dumps([{"name": "media-operator", "status": "stopped"}]),
+            "",
+        )
+        with patch("core.launcher.subprocess.run", return_value=fake):
+            self.assertEqual(get_sandbox_status("sbx", "media-operator"), "stopped")
+            self.assertIsNone(get_sandbox_status("sbx", "nonexistent"))
 
 
 if __name__ == "__main__":

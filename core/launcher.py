@@ -19,11 +19,55 @@ from core.gpu import detect_gpu
 
 
 DEFAULT_BASE_AGENT = "shell"
+DEFAULT_SANDBOX_NAME = "media-operator"
 DEFAULT_BASE_KIT = "ghcr.io/retr0xcc/antigravity-kit:latest"
 DEFAULT_MIXIN_KIT = "ghcr.io/retr0xcc/media-operator-kit:latest"
 DEFAULT_MEDIA_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:media"
 DEFAULT_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:media"
 FALLBACK_TEMPLATE_IMAGE = "ghcr.io/retr0xcc/antigravity-sbx-patched:latest"
+
+
+def ensure_job_dirs(workspace_dir: Path) -> Path:
+    """Ensure workspace/jobs/{pending,running,done} exist and return jobs root."""
+    jobs_root = workspace_dir / "jobs"
+    for sub in ("pending", "running", "done"):
+        (jobs_root / sub).mkdir(parents=True, exist_ok=True)
+    return jobs_root
+
+
+def get_sandbox_status(sbx_bin: str, name: str) -> str | None:
+    """Return sandbox status string ('running', 'stopped', etc.) or None if absent."""
+    try:
+        res = subprocess.run(
+            [sbx_bin, "ls", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = json.loads(res.stdout)
+            items = parsed if isinstance(parsed, list) else parsed.get("sandboxes", [])
+            for item in items:
+                if isinstance(item, dict) and item.get("name") == name:
+                    return str(item.get("status") or item.get("state") or "unknown").lower()
+            return None
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
+        pass
+
+    try:
+        res = subprocess.run(
+            [sbx_bin, "ls", "-q"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            names = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+            if name in names:
+                return "unknown"
+    except (subprocess.SubprocessError, OSError):
+        pass
+    return None
 
 
 def resolve_default_dest(source_dir: Path | str) -> Path:
@@ -174,11 +218,18 @@ def run_sandbox_planner(
     custom_image: str | None = None,
     base_kit_ref: str | None = None,
     mixin_kit_ref: str | None = None,
+    sandbox_name: str = DEFAULT_SANDBOX_NAME,
+    ephemeral: bool = False,
+    recreate: bool = False,
 ) -> tuple[int, Path | None]:
     """Launch the read-only sandbox planner using Docker Sandboxes (sbx) to generate plan.json.
 
+    By default uses a persistent named sandbox (`media-operator`) so the image and
+    agent context stay warm across runs. Pass `ephemeral=True` for legacy one-shot
+    behavior (`--rm`) or `recreate=True` to rebuild the named sandbox from scratch.
+
     Architecture:
-      - Primary Workspace: <workspace> (RW) containing AGENTS.md and host_profile.json
+      - Primary Workspace: <workspace> (RW) containing AGENTS.md, host_profile.json, jobs/
       - Extra Output Mount: <out>:/media/output (RW) for plan.json, summary.md, apply.sh
       - Extra Input Mount:  <source>:/media/input:ro (strict RO hardware protection)
 
@@ -196,6 +247,7 @@ def run_sandbox_planner(
 
     out.mkdir(parents=True, exist_ok=True)
     workspace.mkdir(parents=True, exist_ok=True)
+    jobs_root = ensure_job_dirs(workspace)
 
     # 1. Prepare host hardware & storage context
     profile = build_host_profile(
@@ -209,6 +261,8 @@ def run_sandbox_planner(
         audio_bitrate=audio_bitrate,
         audio_channels=audio_channels,
     )
+    profile["jobs_dir"] = str(jobs_root)
+    profile["sandbox_name"] = sandbox_name
     write_host_profile(out, profile)
     write_host_profile(workspace, profile)
 
@@ -260,46 +314,85 @@ def run_sandbox_planner(
         print(f"  Audio Compression:  {profile['audio_codec'].upper()} ({br_note}{ch_note})")
     print(f"  Host GPU:           {profile['gpu']['name']} ({profile['gpu']['backend'].upper()})")
     print(f"  Sandbox Runner:     {'Docker Sandboxes (sbx)' if sbx_bin else 'Docker Engine (fallback)'}")
+    print(f"  Sandbox Name:       {sandbox_name} ({'ephemeral' if ephemeral else 'persistent'})")
     print(f"  Base Agent:         {eff_base_agent}")
     print(f"  Mixin Kit:          {eff_mixin_kit}")
+    print(f"  Job Queue Dir:      {jobs_root}")
     print(f"  Execution Mode:     {'Headless (Auto-exit)' if headless else 'Interactive TUI'}")
     print("=" * 72 + "\n")
 
     if sbx_bin:
-        # Clean any dangling container with same name before starting
-        subprocess.run(
-            [sbx_bin, "rm", "-f", "agy-media-planner"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        cmd = [
-            sbx_bin, "run",
-            "--rm",
-            "--name", "agy-media-planner",
-            "--template", eff_image,
-            "--kit", eff_mixin_kit,
-        ]
-
-        # Pass API keys if present in host environment
-        for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-            if os.environ.get(key):
-                cmd.extend(["-e", key])
-
-        # Positional arguments: [SANDBOX_KIT] [PRIMARY_WORKSPACE] [EXTRA_WORKSPACES...]
-        cmd.extend([
-            eff_base_agent,
-            str(workspace),
-            f"{out}:/media/output",
-            f"{src}:/media/input:ro",
-            "--",
-        ])
-
-        if eff_base_agent == "shell":
-            agy_cmd = f"exec agy --dangerously-skip-permissions {shlex.quote(prompt_flag)}"
-            cmd.extend(["-l", "-c", agy_cmd])
+        is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+        if ephemeral:
+            subprocess.run(
+                [sbx_bin, "rm", "-f", sandbox_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            cmd = [
+                sbx_bin, "run",
+                "--rm",
+                "--name", sandbox_name,
+                "--template", eff_image,
+                "--kit", eff_mixin_kit,
+            ]
+            for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                if os.environ.get(key):
+                    cmd.extend(["-e", key])
+            cmd.extend([
+                eff_base_agent,
+                str(workspace),
+                f"{out}:/media/output",
+                f"{src}:/media/input:ro",
+                "--",
+            ])
+            if eff_base_agent == "shell":
+                agy_cmd = f"exec agy --dangerously-skip-permissions {shlex.quote(prompt_flag)}"
+                cmd.extend(["-l", "-c", agy_cmd])
+            else:
+                cmd.extend(["--dangerously-skip-permissions", prompt_flag])
         else:
-            cmd.extend(["--dangerously-skip-permissions", prompt_flag])
+            existing_status = get_sandbox_status(sbx_bin, sandbox_name)
+            if recreate and existing_status is not None:
+                print(f"[*] Recreating persistent sandbox '{sandbox_name}'...")
+                subprocess.run([sbx_bin, "rm", "-f", sandbox_name], check=False)
+                existing_status = None
+
+            if existing_status is None:
+                print(f"[*] Creating persistent sandbox '{sandbox_name}'...")
+                create_cmd = [
+                    sbx_bin, "create",
+                    "--name", sandbox_name,
+                    "--template", eff_image,
+                    "--kit", eff_mixin_kit,
+                ]
+                for key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                    if os.environ.get(key):
+                        create_cmd.extend(["-e", key])
+                create_cmd.extend([
+                    eff_base_agent,
+                    str(workspace),
+                    f"{out}:/media/output",
+                    f"{src}:/media/input:ro",
+                ])
+                c_res = subprocess.run(create_cmd)
+                if c_res.returncode != 0:
+                    return c_res.returncode, None
+                existing_status = "stopped"
+            else:
+                print(f"[*] Reusing persistent sandbox '{sandbox_name}' (status: {existing_status})")
+
+            if "running" not in existing_status:
+                s_res = subprocess.run([sbx_bin, "start", sandbox_name])
+                if s_res.returncode != 0:
+                    return s_res.returncode, None
+
+            cmd = [sbx_bin, "exec"]
+            if not headless and is_tty:
+                cmd.append("-it")
+            elif not headless:
+                cmd.append("-i")
+            cmd.extend([sandbox_name, "agy", "--dangerously-skip-permissions", prompt_flag])
     else:
         # Fallback to direct Docker if sbx is not installed
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()

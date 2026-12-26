@@ -14,6 +14,7 @@ import logging
 import os
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -170,6 +171,185 @@ def _probe_subtitle_streams(src: Path) -> list[dict[str, Any]]:
     return _probe_streams(src, "s", "stream=index,codec_name,codec_tag_string")
 
 
+def probe_media_summary(path: Path) -> dict[str, Any]:
+    """Return compact ffprobe summary (duration, stream counts, size) or {} if unavailable."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path.is_file():
+        return {}
+    cmd = [
+        ffprobe,
+        "-v", "error",
+        "-show_entries", "format=duration,size:stream=codec_type,codec_name",
+        "-of", "json",
+        str(path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        data = json.loads(res.stdout)
+        streams = data.get("streams") or []
+        fmt = data.get("format") or {}
+        raw_dur = fmt.get("duration")
+        duration = float(raw_dur) if raw_dur not in (None, "N/A", "") else None
+        raw_size = fmt.get("size")
+        size = int(raw_size) if raw_size not in (None, "N/A", "") else path.stat().st_size
+        return {
+            "duration": duration,
+            "size": size,
+            "video_count": sum(1 for s in streams if s.get("codec_type") == "video"),
+            "audio_count": sum(1 for s in streams if s.get("codec_type") == "audio"),
+            "subtitle_count": sum(1 for s in streams if s.get("codec_type") == "subtitle"),
+            "video_codecs": [s.get("codec_name") for s in streams if s.get("codec_type") == "video"],
+            "audio_codecs": [s.get("codec_name") for s in streams if s.get("codec_type") == "audio"],
+        }
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError):
+        return {}
+
+
+def verify_media_output(src: Path, dst: Path, *, is_sample: bool = False) -> list[str]:
+    """Compare source and output media integrity via ffprobe; returns list of errors."""
+    if not dst.is_file() or dst.stat().st_size == 0:
+        return [f"Output file missing or empty: {dst}"]
+    src_info = probe_media_summary(src)
+    dst_info = probe_media_summary(dst)
+    if not src_info or not dst_info:
+        return []
+    errors: list[str] = []
+    if src_info["video_count"] > 0 and dst_info["video_count"] < src_info["video_count"]:
+        errors.append(
+            f"Video stream count dropped ({src_info['video_count']} -> {dst_info['video_count']})"
+        )
+    if src_info["audio_count"] > 0 and dst_info["audio_count"] < src_info["audio_count"]:
+        errors.append(
+            f"Audio stream count dropped ({src_info['audio_count']} -> {dst_info['audio_count']})"
+        )
+    if src_info["subtitle_count"] > 0 and dst_info["subtitle_count"] < src_info["subtitle_count"]:
+        errors.append(
+            f"Subtitle stream count dropped ({src_info['subtitle_count']} -> {dst_info['subtitle_count']})"
+        )
+    if not is_sample:
+        s_dur = src_info.get("duration")
+        d_dur = dst_info.get("duration")
+        if s_dur and s_dur > 0 and d_dur is not None:
+            tol = max(2.0, s_dur * 0.01)
+            if abs(d_dur - s_dur) > tol:
+                errors.append(
+                    f"Duration mismatch ({s_dur:.2f}s -> {d_dur:.2f}s, tolerance ±{tol:.2f}s)"
+                )
+    return errors
+
+
+def _backup_existing_dst(dst: Path, trash_dir: Path | None) -> Path | None:
+    """Move an existing destination file into trash_dir before overwriting, returning backup path."""
+    if not trash_dir or (not dst.exists() and not dst.is_symlink()):
+        return None
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = trash_dir / f"{stamp}_{dst.name}"
+    idx = 1
+    while backup.exists():
+        backup = trash_dir / f"{stamp}_{idx}_{dst.name}"
+        idx += 1
+    try:
+        shutil.move(str(dst), str(backup))
+        return backup
+    except OSError:
+        shutil.copy2(dst, backup)
+        dst.unlink()
+        return backup
+
+
+def _replace_dst_safe(tmp_dst: Path, dst: Path, trash_dir: Path | None) -> Path | None:
+    """Atomically replace dst with tmp_dst, preserving any previous dst in trash_dir."""
+    backup = None
+    if dst.exists() or dst.is_symlink():
+        if trash_dir is not None:
+            backup = _backup_existing_dst(dst, trash_dir)
+        else:
+            dst.unlink()
+    os.replace(tmp_dst, dst)
+    return backup
+
+
+def write_journal(journal_path: Path, entries: list[dict[str, Any]], meta: dict[str, Any] | None = None) -> Path:
+    """Atomically persist an execution journal JSON file."""
+    journal_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": "1.0",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        **(meta or {}),
+        "entries": entries,
+    }
+    tmp = journal_path.with_suffix(".journal.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, journal_path)
+    return journal_path
+
+
+def undo_journal(
+    journal_path: Path | str,
+    dry_run: bool = False,
+    progress_cb: Callable[[str], None] | None = None,
+) -> bool:
+    """Revert mutations recorded in journal.json in reverse order."""
+    p = Path(journal_path)
+    if not p.is_file():
+        raise PlanError(f"Journal file not found: {journal_path}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    entries = list(data.get("entries") or [])
+
+    def report(text: str) -> None:
+        if progress_cb:
+            progress_cb(text)
+        else:
+            print(text)
+
+    ok_all = True
+    prefix = "[SIMULATION] " if dry_run else ""
+    report(f"==> {prefix}Undoing {len(entries)} journal entry(ies) from {p}...")
+
+    for entry in reversed(entries):
+        op = entry.get("op")
+        if op == "mkdir":
+            target = Path(entry["path"])
+            if entry.get("created") and target.is_dir():
+                try:
+                    if not any(target.iterdir()):
+                        report(f"[RMDIR] {target}")
+                        if not dry_run:
+                            target.rmdir()
+                    else:
+                        report(f"[SKIP] Directory not empty: {target}")
+                except OSError as e:
+                    report(f"[ERROR] Failed to remove dir {target}: {e}")
+                    ok_all = False
+            continue
+
+        dst = Path(entry["dst"])
+        backup_raw = entry.get("backup")
+        if backup_raw:
+            backup = Path(backup_raw)
+            if not backup.exists():
+                report(f"[ERROR] Backup missing for restore: {backup} -> {dst}")
+                ok_all = False
+                continue
+            report(f"[RESTORE] {backup.name} -> {dst}")
+            if not dry_run:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists() or dst.is_symlink():
+                    dst.unlink()
+                shutil.move(str(backup), str(dst))
+        elif not entry.get("existed_before", False):
+            if dst.exists() or dst.is_symlink():
+                report(f"[UNLINK] {dst}")
+                if not dry_run:
+                    dst.unlink()
+
+    report(f"==> {prefix}Undo {'completed' if ok_all else 'completed with errors'}.")
+    return ok_all
+
+
 def _build_subtitle_ffmpeg_args(src: Path, dst: Path | None = None) -> list[str]:
     """Build per-stream FFmpeg subtitle codec args, converting Matroska-incompatible codecs to srt."""
     args: list[str] = ["-c:s", "copy"]
@@ -294,6 +474,9 @@ def validate_plan(data: dict[str, Any]) -> list[str]:
                 ach = act.get("audio_channels")
                 if ach is not None and (not isinstance(ach, int) or isinstance(ach, bool) or ach <= 0):
                     errors.append(f"Action #{i} (transcode) has invalid audio_channels: {ach}")
+                ss = act.get("sample_seconds")
+                if ss is not None and (isinstance(ss, bool) or not isinstance(ss, (int, float)) or ss <= 0):
+                    errors.append(f"Action #{i} (transcode) has invalid sample_seconds: {ss}")
 
     return errors
 
@@ -302,10 +485,13 @@ def execute_action(
     action: dict[str, Any],
     dry_run: bool = False,
     progress_cb: Callable[[str], None] | None = None,
+    *,
+    trash_dir: Path | None = None,
+    journal_entries: list[dict[str, Any]] | None = None,
+    verify: bool = True,
 ) -> bool:
     """Execute a single plan action safely on the host."""
     act_type = action["type"]
-    msg = f"Executing {act_type}: "
 
     def report(text: str) -> None:
         if progress_cb:
@@ -315,9 +501,12 @@ def execute_action(
 
     if act_type == "mkdir":
         target = Path(action["path"])
+        existed = target.exists()
         report(f"[MKDIR] {target}")
         if not dry_run:
             target.mkdir(parents=True, exist_ok=True)
+            if journal_entries is not None and not existed:
+                journal_entries.append({"op": "mkdir", "path": str(target), "created": True})
         return True
 
     src = Path(action["src"])
@@ -331,6 +520,8 @@ def execute_action(
     if not dry_run:
         dst.parent.mkdir(parents=True, exist_ok=True)
 
+    existed_before = dst.exists() or dst.is_symlink()
+
     if act_type == "link":
         report(f"[LINK] {src.name} -> {dst}")
         if dry_run:
@@ -340,20 +531,33 @@ def execute_action(
             report(f"  [OK] Already linked: {dst.name}")
             return True
 
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
+        backup = None
+        if existed_before:
+            backup = _backup_existing_dst(dst, trash_dir) if trash_dir is not None else None
+            if backup is None and (dst.exists() or dst.is_symlink()):
+                dst.unlink()
 
         try:
             os.link(src, dst)
-            return True
         except OSError as e:
             # Cross-device link fallback (different filesystems/partitions)
             if e.errno == 18:  # EXDEV
                 report(f"  [WARN] Cross-device link not supported; copying instead: {dst.name}")
                 shutil.copy2(src, dst)
-                return True
-            report(f"  [ERROR] Link failed: {e}")
-            return False
+            else:
+                if backup and backup.exists():
+                    shutil.move(str(backup), str(dst))
+                report(f"  [ERROR] Link failed: {e}")
+                return False
+        if journal_entries is not None:
+            journal_entries.append({
+                "op": "link",
+                "src": str(src),
+                "dst": str(dst),
+                "backup": str(backup) if backup else None,
+                "existed_before": existed_before,
+            })
+        return True
 
     elif act_type == "remux":
         report(f"[REMUX] {src.name} -> {dst}")
@@ -393,9 +597,22 @@ def execute_action(
                 if tmp_dst.exists():
                     tmp_dst.unlink()
                 return False
-            if dst.exists() or dst.is_symlink():
-                dst.unlink()
-            os.replace(tmp_dst, dst)
+            if verify:
+                v_errs = verify_media_output(src, tmp_dst)
+                if v_errs:
+                    report("  [ERROR] Remux post-check failed: " + "; ".join(v_errs))
+                    if tmp_dst.exists():
+                        tmp_dst.unlink()
+                    return False
+            backup = _replace_dst_safe(tmp_dst, dst, trash_dir)
+            if journal_entries is not None:
+                journal_entries.append({
+                    "op": "remux",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backup": str(backup) if backup else None,
+                    "existed_before": existed_before,
+                })
             return True
         except Exception as e:
             report(f"  [ERROR] Remux execution error: {e}")
@@ -414,10 +631,17 @@ def execute_action(
         audio_bitrate = action.get("audio_bitrate")
         audio_channels = action.get("audio_channels")
         force_reencode = bool(action.get("force_reencode", False))
+        sample_seconds = action.get("sample_seconds")
+        is_sample = sample_seconds is not None
+
+        if is_sample and _is_same_file(src, dst):
+            report("  [ERROR] Refusing sample_seconds transcode when src == dst")
+            return False
 
         audio_desc = f", audio={audio_codec}" if audio_codec != "copy" else ""
         video_desc = "copy" if video_copy else f"{encoder}, Q={quality}"
-        report(f"[TRANSCODE] {src.name} ({video_desc}{audio_desc}) -> {dst}")
+        sample_desc = f", sample={sample_seconds}s" if is_sample else ""
+        report(f"[TRANSCODE] {src.name} ({video_desc}{audio_desc}{sample_desc}) -> {dst}")
         if dry_run:
             return True
 
@@ -436,7 +660,8 @@ def execute_action(
         subtitle_args = _build_subtitle_ffmpeg_args(src, dst)
         cmd: list[str] = [ffmpeg, "-y", "-nostdin", "-hide_banner", "-loglevel", "warning"]
         common_maps = ["-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c:v", "copy"]
-        common_tail = [*audio_args, *subtitle_args, "-c:t", "copy", str(tmp_dst)]
+        sample_args = ["-t", str(sample_seconds)] if is_sample else []
+        common_tail = [*audio_args, *subtitle_args, "-c:t", "copy", *sample_args, str(tmp_dst)]
 
         if video_copy:
             cmd.extend(["-i", str(src), *common_maps, *common_tail])
@@ -488,10 +713,18 @@ def execute_action(
                     tmp_dst.unlink()
                 return False
 
+            if verify:
+                v_errs = verify_media_output(src, tmp_dst, is_sample=is_sample)
+                if v_errs:
+                    report("  [ERROR] Transcode post-check failed: " + "; ".join(v_errs))
+                    if tmp_dst.exists():
+                        tmp_dst.unlink()
+                    return False
+
             # Size Rollback Safety: check if compressed file is actually smaller
             orig_size = src.stat().st_size
             comp_size = tmp_dst.stat().st_size
-            if comp_size >= orig_size and not action.get("force_keep", False):
+            if not is_sample and comp_size >= orig_size and not action.get("force_keep", False):
                 report(f"  [ROLLBACK] Transcoded size ({comp_size} B) >= Original ({orig_size} B). Keeping original.")
                 tmp_dst.unlink()
                 # Preserve dst if it already exists (in-place src == dst or existing hardlink).
@@ -504,15 +737,33 @@ def execute_action(
                             shutil.copy2(src, dst)
                         else:
                             raise
+                    if journal_entries is not None:
+                        journal_entries.append({
+                            "op": "link",
+                            "src": str(src),
+                            "dst": str(dst),
+                            "backup": None,
+                            "existed_before": False,
+                        })
                 return True
 
-            # [COMMIT] Verified tmp_dst is non-empty and smaller (or force_keep=True).
-            # Unlink dst before os.replace so hardlinked sources keep their original inode intact.
-            if dst.exists() or dst.is_symlink():
-                dst.unlink()
-            os.replace(tmp_dst, dst)
-            saved_mb = (orig_size - comp_size) / (1024 * 1024)
-            report(f"  [SAVED] {saved_mb:.1f} MB saved! Committed: {dst.name}")
+            # [COMMIT] Verified tmp_dst is non-empty and smaller (or force_keep=True / sample).
+            # Backup/unlink dst before os.replace so hardlinked sources keep their original inode intact.
+            backup = _replace_dst_safe(tmp_dst, dst, trash_dir)
+            if journal_entries is not None:
+                journal_entries.append({
+                    "op": "transcode",
+                    "src": str(src),
+                    "dst": str(dst),
+                    "backup": str(backup) if backup else None,
+                    "existed_before": existed_before,
+                    "sample": is_sample,
+                })
+            if is_sample:
+                report(f"  [SAMPLE] {comp_size / (1024 * 1024):.1f} MB written: {dst.name}")
+            else:
+                saved_mb = (orig_size - comp_size) / (1024 * 1024)
+                report(f"  [SAVED] {saved_mb:.1f} MB saved! Committed: {dst.name}")
             return True
         except Exception as e:
             report(f"  [ERROR] Transcode error: {e}")
@@ -530,14 +781,18 @@ def execute_plan(
     audio_codec: str | None = None,
     audio_bitrate: str | int | None = None,
     audio_channels: int | None = None,
+    journal_path: Path | str | None = None,
+    trash_dir: Path | str | None = None,
+    verify: bool = True,
 ) -> bool:
-    """Execute all actions in plan.json."""
+    """Execute all actions in plan.json, recording a rollback journal when not dry_run."""
     if audio_codec is not None and audio_codec.lower() not in _SUPPORTED_AUDIO_CODECS:
         raise PlanError(f"Unsupported audio_codec override: {audio_codec}")
     if audio_channels is not None and audio_channels <= 0:
         raise PlanError(f"Invalid audio_channels override: {audio_channels}")
 
-    data = load_plan(plan_path)
+    p_path = Path(plan_path)
+    data = load_plan(p_path)
     errs = validate_plan(data)
     if errs:
         raise PlanError(f"Invalid plan format:\n" + "\n".join(f"- {e}" for e in errs))
@@ -545,6 +800,13 @@ def execute_plan(
     actions = data.get("actions", [])
     total = len(actions)
     success_count = 0
+    journal_entries: list[dict[str, Any]] | None = None if dry_run else []
+    eff_journal: Path | None = None
+    eff_trash: Path | None = None
+    if not dry_run:
+        run_stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        eff_journal = Path(journal_path) if journal_path else (p_path.parent / "journal.json")
+        eff_trash = Path(trash_dir) if trash_dir else (eff_journal.parent / ".trash" / run_stamp)
 
     prefix = "[SIMULATION] " if dry_run else ""
     if progress_cb:
@@ -564,8 +826,27 @@ def execute_plan(
                 eff_act["audio_bitrate"] = audio_bitrate
             if audio_channels is not None:
                 eff_act["audio_channels"] = audio_channels
-        if execute_action(eff_act, dry_run=dry_run, progress_cb=progress_cb):
+        if execute_action(
+            eff_act,
+            dry_run=dry_run,
+            progress_cb=progress_cb,
+            trash_dir=eff_trash,
+            journal_entries=journal_entries,
+            verify=verify,
+        ):
             success_count += 1
+
+    if eff_journal is not None and journal_entries is not None and journal_entries:
+        write_journal(
+            eff_journal,
+            journal_entries,
+            meta={"plan_file": str(p_path.resolve()), "succeeded": success_count, "total": total},
+        )
+        j_msg = f"==> Journal saved: {eff_journal} (undo with: bin/operate undo {eff_journal})"
+        if progress_cb:
+            progress_cb(j_msg)
+        else:
+            print(j_msg)
 
     summary = f"\n==> {prefix}Finished: {success_count}/{total} action(s) successful."
     if progress_cb:

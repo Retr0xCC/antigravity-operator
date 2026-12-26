@@ -30,6 +30,8 @@
  │ 2. ФАЗА ПРИМЕНЕНИЯ (Нативно на хосте под правами пользователя)         │
  │    - Человек видит понятный отчет summary.md перед запуском            │
  │    - Хостовый раннер безопасно выполняет plan.json (shell=False)       │
+ │    - Декларативная очередь jobs/pending -> jobs/done (operate watch)   │
+ │    - Post-check через ffprobe + journal.json / operate undo            │
  │    - Жесткие ссылки (os.link) для TRaSH Guides без дублирования места  │
  │    - Нативное GPU-кодирование (AMD VA-API AV1/HEVC, NVIDIA NVENC)      │
  │    - Торренты продолжают непрерывно раздаваться                        │
@@ -63,15 +65,26 @@ bin/operate run /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/st
 
 ### 3. Раздельные шаги (Только план или Только применение)
 ```bash
-# 1. Сгенерировать план без применения
+# 1. Сгенерировать план в постоянной песочнице media-operator
 bin/operate plan /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV --out ./out
 
 # 2. Изучить сгенерированный отчет
 cat ./out/summary.md
 
-# 3. Применить готовый план на хосте
+# 3. Применить готовый план на хосте (пишет journal.json + бэкапы в .trash/)
 bin/operate apply ./out/plan.json
+
+# 4. Откатить изменения при необходимости
+bin/operate undo ./out/journal.json
 ```
+
+### 4. Постоянная песочница и живая очередь GPU (`bin/operate watch`)
+По умолчанию `plan`/`run` переиспользуют постоянную песочницу `media-operator` (без повторного прогрева образа; `--recreate` пересоздаст, `--ephemeral` вернёт одноразовый режим `--rm`).
+Чтобы агент внутри SBX мог запускать GPU-кодирование и `ffprobe`-проверку прямо в ходе сессии (без проброса GPU в microVM), запусти на хосте:
+```bash
+bin/operate watch --workspace ./workspace
+```
+Агент кладёт декларативные JSON-задачи (`probe`, `verify`, `link`, `remux`, `transcode`, `plan`, без произвольного shell) в `workspace/jobs/pending/<id>.json` и читает результат (`status`, `logs`, `errors`, `journal`, `probe`) из `workspace/jobs/done/<id>.json`. Для тестового фрагмента можно передать `"sample_seconds": 30` (при `src != dst`).
 
 ---
 
@@ -124,8 +137,9 @@ antigravity-operator/
 ├── core/
 │   ├── cli.py                 # Диспетчер команд CLI
 │   ├── gpu.py                 # Полноценный хостовый детектор GPU
-│   ├── launcher.py            # Подготовка host_profile.json и запуск SBX
-│   └── plan.py                # Безопасный хостовый раннер plan.json
+│   ├── launcher.py            # Постоянная SBX-песочница и host_profile.json
+│   ├── plan.py                # Безопасный раннер plan.json, post-check и undo
+│   └── watcher.py             # Декларативный воркер очереди jobs/pending -> done
 ├── kits/
 │   └── media-operator/        # Mixin Kit для antigravity-sbx-patched
 │       ├── spec.yaml          # Декларация кита и сетевой allowlist

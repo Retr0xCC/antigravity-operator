@@ -30,6 +30,8 @@ The previous monolithic container model has been replaced with a clean two-phase
  │ 2. EXECUTION PHASE (Native Host execution with user permissions)       │
  │    - Human reviews clear summary.md before applying                    │
  │    - Host runner safely executes plan.json (shell=False)               │
+ │    - Declarative queue jobs/pending -> jobs/done (operate watch)       │
+ │    - ffprobe post-check + journal.json / operate undo                  │
  │    - Zero-copy hardlinks (os.link) per TRaSH Guides                    │
  │    - Native hardware GPU transcoding (AMD VA-API AV1/HEVC, NVENC)      │
  │    - Continuous torrent seeding remains uninterrupted                  │
@@ -52,12 +54,23 @@ bin/operate run /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/st
 
 ### 3. Step-by-Step Workflow
 ```bash
-# 1. Generate plan without applying
+# 1. Generate plan in the persistent media-operator sandbox
 bin/operate plan /mnt/storage/Downloads/Torrents/Sousou_no_Frieren --dest /mnt/storage/Media/TV --out ./out
 
 # 2. Review summary
 cat ./out/summary.md
 
-# 3. Apply verified plan on host
+# 3. Apply verified plan on host (writes journal.json + .trash/ backups)
 bin/operate apply ./out/plan.json
+
+# 4. Roll back if needed
+bin/operate undo ./out/journal.json
 ```
+
+### 4. Persistent Sandbox & Host GPU Job Queue (`bin/operate watch`)
+By default, `plan` and `run` reuse a persistent named SBX sandbox (`media-operator`) so the image and agent context stay warm (`--recreate` rebuilds it, `--ephemeral` restores legacy `--rm`).
+To run native host GPU transcoding and `ffprobe` checks interactively without GPU passthrough into microVM:
+```bash
+bin/operate watch --workspace ./workspace
+```
+Drop declarative JSON jobs (`probe`, `verify`, `link`, `remux`, `transcode`, `plan` — no arbitrary shell) into `workspace/jobs/pending/<id>.json` and read results (`status`, `logs`, `errors`, `journal`, `probe`) from `workspace/jobs/done/<id>.json`. Pass `"sample_seconds": 30` (with `src != dst`) for a fast test encode.

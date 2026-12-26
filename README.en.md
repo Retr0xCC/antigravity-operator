@@ -1,82 +1,92 @@
-**English** | [Русский](README.ru.md)
+<div align="center">
 
 # Antigravity Operator
 
-> Lightweight host launcher and plan executor for Plex/Jellyfin libraries ([TRaSH Guides](https://trash-guides.info/Hardlinks/Hardlinks-and-Instant-Moves/)), built to work with an isolated Docker Sandbox (SBX) Mixin Kit.
+Plex/Jellyfin library organization that preserves torrent seeding and uses native host GPU encoding.
 
 [![CLI: operate](https://img.shields.io/badge/CLI-operate-blue.svg)](bin/operate)
-[![Base: antigravity-sbx-patched](https://img.shields.io/badge/Base-antigravity--sbx--patched-blueviolet.svg)](https://github.com/Retr0xCC/antigravity-sbx-patched)
-[![Runtime: Docker Sandboxes (SBX)](https://img.shields.io/badge/Runtime-Docker%20Sandboxes%20(SBX)-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/)
-[![GPU: AMD AV1 & NVIDIA NVENC](https://img.shields.io/badge/GPU-AMD%20AV1%20%7C%20NVENC-ED1C24?logo=amd&logoColor=white)](#hardware-gpu-acceleration)
+[![Runtime: SBX](https://img.shields.io/badge/Runtime-Docker%20Sandboxes-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/)
+[![GPU: VA-API | NVENC](https://img.shields.io/badge/GPU-VA--API%20%7C%20NVENC-ED1C24?logo=amd&logoColor=white)](docs/en/modes-and-audio.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
----
+[Русский](README.ru.md) • [Quick Start](#quick-start) • [Docs](docs/en/README.md) • [Codeberg](https://codeberg.org/Retr0xCC/antigravity-operator) • [GitHub](https://github.com/Retr0xCC/antigravity-operator)
 
-## Architecture: RO Sandbox → Plan → Native Host Execution
+</div>
 
-The previous monolithic container model has been replaced with a clean two-phase pipeline:
+## Why
 
-```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │ 1. PLANNING PHASE (Docker Sandbox microVM / SBX Kit)                   │
- │    - Raw torrent downloads mounted strictly READ-ONLY (:ro)            │
- │    - Agent (agy) inspects streams via ffprobe and mkvmerge             │
- │    - Outbound network locked to strict metadata allowlist              │
- │    - Writes output plan to dedicated RW folder: plan.json, summary.md  │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │ 2. EXECUTION PHASE (Native Host execution with user permissions)       │
- │    - Human reviews clear summary.md before applying                    │
- │    - Host runner safely executes plan.json (shell=False)               │
- │    - Declarative queue jobs/pending -> jobs/done (operate watch)       │
- │    - ffprobe post-check + journal.json / operate undo                  │
- │    - Zero-copy hardlinks (os.link) per TRaSH Guides                    │
- │    - Native hardware GPU transcoding (AMD VA-API AV1/HEVC, NVENC)      │
- │    - Continuous torrent seeding remains uninterrupted                  │
- └────────────────────────────────────────────────────────────────────────┘
-```
+Releases arrive in inconsistent layouts with external audio tracks, subtitles, fonts, specials, and mixed codecs. Sorting them manually for Jellyfin or Plex wastes time and risks breaking torrent seeding.
 
----
+- **Adapts to any release layout:** inspects streams with `ffprobe`/`mkvmerge`, verifies canonical titles and episode numbering on IMDb, and maps files into standard `Movies/`, `TV/`, and `Books/` folders.
+- **Protects source files:** mounts the disk containing `Downloads/` and `Media/` into the SBX sandbox strictly read-only (`:ro`). Hardlinks (`os.link`) avoid duplicating storage and keep torrents seeding.
+- **Reviewable and reversible:** produces `plan.json` and `summary.md` before touching any file, then applies changes on the host with `ffprobe` post-checks and `journal.json` rollback (`undo`).
+- **Native host GPU:** runs AV1/HEVC and Opus/AAC transcoding directly on the host GPU without GPU passthrough into microVMs.
 
 ## Quick Start
 
-### 1. Configure Storage Disk (`.env`)
-Copy `.env.example` to `.env` and point `MEDIA_ROOT` at your disk containing sibling `Downloads/` and `Media/` folders:
+Requirements: Linux/macOS, [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/), `ffmpeg`/`ffprobe`, optional `mkvtoolnix`, and GHCR kit access enabled once:
+
 ```bash
+sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/retr0xcc/"]'
+```
+
+### 1. Clone and configure the media disk
+
+```bash
+git clone https://github.com/Retr0xCC/antigravity-operator.git
+cd antigravity-operator
 cp .env.example .env
-# Edit .env:
-# MEDIA_ROOT=/path/to/disk
-bin/operate doctor
-```
-The persistent `media-operator` sandbox mounts `MEDIA_ROOT` once as `/media/input:ro` (using remote GHCR kits: `ghcr.io/retr0xcc/media-operator-kit:latest` and `ghcr.io/retr0xcc/antigravity-shared-kit:latest`).
-
-### 2. Full Workflow (Plan + Review + Interactive Apply)
-```bash
-# Relative to MEDIA_ROOT (or pass an absolute path inside MEDIA_ROOT)
-bin/operate run Downloads/Torrents/Sousou_no_Frieren --dest /path/to/disk/Media/TV
 ```
 
-### 3. Step-by-Step Workflow
-```bash
-# 1. Generate plan in the persistent media-operator sandbox
-bin/operate plan Downloads/Torrents/Sousou_no_Frieren --out ./out
+Set `MEDIA_ROOT` in `.env` to the disk root containing `Downloads/` and `Media/`:
 
-# 2. Review summary
+```dotenv
+MEDIA_ROOT=/path/to/disk
+```
+
+### 2. Check environment
+
+```bash
+./bin/operate doctor
+```
+
+Verifies `sbx`, `ffmpeg`/`ffprobe`, `mkvmerge`, host GPU, remote GHCR kits (`media-operator-kit` and `antigravity-shared-kit`), and the presence of `Downloads/` and `Media/`.
+
+### 3. Generate a plan
+
+```bash
+# Paths can be relative to MEDIA_ROOT
+./bin/operate plan Downloads/Torrents/SomeShow --mode link
+
+# Or compress an existing library folder using host GPU + Opus audio
+./bin/operate plan Media/TV/SomeShow --mode compress
+```
+
+The first run creates a persistent `media-operator` sandbox with shared Antigravity auth (`antigravity-shared-kit`) and a read-only mount of `MEDIA_ROOT`.
+
+### 4. Review and apply
+
+```bash
 cat ./out/summary.md
-
-# 3. Apply verified plan on host (writes journal.json + .trash/ backups)
-bin/operate apply ./out/plan.json
-
-# 4. Roll back if needed
-bin/operate undo ./out/journal.json
+./bin/operate apply ./out/plan.json --dry-run
+./bin/operate apply ./out/plan.json
 ```
 
-### 4. Persistent Sandbox & Host GPU Job Queue (`bin/operate watch`)
-By default, `plan` and `run` reuse a persistent named SBX sandbox (`media-operator`) with `MEDIA_ROOT` mounted read-only at `/media/input:ro` and shared Google auth via `antigravity-shared-kit` (`--no-shared-auth` disables it, `--recreate` rebuilds it, `--ephemeral` restores legacy `--rm`).
-To run native host GPU transcoding and `ffprobe` checks interactively without GPU passthrough into microVM:
+Roll back if needed:
+
 ```bash
-bin/operate watch --workspace ./workspace
+./bin/operate undo ./out/journal.json
 ```
-Drop declarative JSON jobs (`probe`, `verify`, `link`, `remux`, `transcode`, `plan` — no arbitrary shell) into `workspace/jobs/pending/<id>.json` and read results (`status`, `logs`, `errors`, `journal`, `probe`) from `workspace/jobs/done/<id>.json`. Pass `"sample_seconds": 30` (with `src != dst`) for a fast test encode.
+
+## Documentation
+
+| Page | Description |
+| :--- | :--- |
+| [docs/en/README.md](docs/en/README.md) | Documentation index and workflow summary |
+| [docs/en/modes-and-audio.md](docs/en/modes-and-audio.md) | `link`, `remux`, `compress`, `full` modes, Opus/AAC options, bitrates |
+| [docs/en/watch-and-undo.md](docs/en/watch-and-undo.md) | Persistent sandbox, `--mount-root`, `operate watch` GPU queue, `sample_seconds`, `undo` |
+| [docs/en/troubleshooting.md](docs/en/troubleshooting.md) | Common issues: changing disk root, `--recreate`, `--no-shared-auth`, GPU checks |
+
+## License
+
+[MIT](LICENSE)

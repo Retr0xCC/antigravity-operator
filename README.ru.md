@@ -1,156 +1,92 @@
-[English](README.en.md) | **Русский**
+<div align="center">
 
 # Antigravity Operator
 
-> Тонкий хостовый лаунчер и исполнитель планов медиатеки Plex/Jellyfin ([TRaSH Guides](https://trash-guides.info/Hardlinks/Hardlinks-and-Instant-Moves/)), работающий в связке с изолированным Docker Sandbox (SBX) Mixin Kit.
+Организация медиатеки Plex/Jellyfin с сохранением раздач и нативным GPU-кодированием на хосте.
 
 [![CLI: operate](https://img.shields.io/badge/CLI-operate-blue.svg)](bin/operate)
-[![Base: antigravity-sbx-patched](https://img.shields.io/badge/Base-antigravity--sbx--patched-blueviolet.svg)](https://github.com/Retr0xCC/antigravity-sbx-patched)
-[![Runtime: Docker Sandboxes (SBX)](https://img.shields.io/badge/Runtime-Docker%20Sandboxes%20(SBX)-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/)
-[![GPU: AMD AV1 & NVIDIA NVENC](https://img.shields.io/badge/GPU-AMD%20AV1%20%7C%20NVENC-ED1C24?logo=amd&logoColor=white)](#аппаратное-ускорение-gpu)
+[![Runtime: SBX](https://img.shields.io/badge/Runtime-Docker%20Sandboxes-2496ED?logo=docker&logoColor=white)](https://docs.docker.com/ai/sandboxes/)
+[![GPU: VA-API | NVENC](https://img.shields.io/badge/GPU-VA--API%20%7C%20NVENC-ED1C24?logo=amd&logoColor=white)](docs/modes-and-audio.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
----
+[English](README.en.md) • [Быстрый старт](#быстрый-старт) • [Документация](docs/README.md) • [Codeberg](https://codeberg.org/Retr0xCC/antigravity-operator) • [GitHub](https://github.com/Retr0xCC/antigravity-operator)
 
-## Новая архитектура: RO-песочница → План → Нативное исполнение на хосте
+</div>
 
-Старая модель прямого запуска тяжёлого Docker-контейнера с GPU-пробросом, root-правами и перезаписью файлов на хосте заменена на чистую двухфазную архитектуру:
+## Зачем
 
-```text
- ┌────────────────────────────────────────────────────────────────────────┐
- │ 1. ФАЗА АНАЛИЗА (Docker Sandbox microVM / SBX Kit)                     │
- │    - Исходные файлы торрентов монтируются строго в READ-ONLY (:ro)    │
- │    - Агент (agy) анализирует кодеки через ffprobe и mkvmerge           │
- │    - Сеть ограничена строгим allowlist (TMDb, IMDb, Wikipedia, Books) │
- │    - Вывод в отдельную RW-папку: plan.json, summary.md, apply.sh       │
- └───────────────────────────────────┬────────────────────────────────────┘
-                                     │
-                                     ▼
- ┌────────────────────────────────────────────────────────────────────────┐
- │ 2. ФАЗА ПРИМЕНЕНИЯ (Нативно на хосте под правами пользователя)         │
- │    - Человек видит понятный отчет summary.md перед запуском            │
- │    - Хостовый раннер безопасно выполняет plan.json (shell=False)       │
- │    - Декларативная очередь jobs/pending -> jobs/done (operate watch)   │
- │    - Post-check через ffprobe + journal.json / operate undo            │
- │    - Жесткие ссылки (os.link) для TRaSH Guides без дублирования места  │
- │    - Нативное GPU-кодирование (AMD VA-API AV1/HEVC, NVIDIA NVENC)      │
- │    - Торренты продолжают непрерывно раздаваться                        │
- └────────────────────────────────────────────────────────────────────────┘
-```
+Раздачи и личные архивы приходят в произвольной структуре: разные схемы именования, внешние дорожки, субтитры, шрифты, спецвыпуски и нестандартные кодеки. Ручная сортировка для Jellyfin или Plex занимает время и ломает раздачу торрентов.
 
-### Преимущества новой архитектуры:
-1. **100% безопасность исходных файлов:** Медиа-каталог примонтирован в `:ro`. Агент физически не способен удалить, испортить или переместить ни одного скачанного файла.
-2. **Никаких проблем с UID/GID и OAuth-томами:** Вся сессия агента и токены изолированы внутри SBX, а применение плана происходит от вашего реального пользователя на хосте.
-3. **Нативный GPU хоста:** Кодирование видео (AV1/HEVC) запускается локально без виртуализации, эмуляции драйверов и возни с `/dev/dri` внутри контейнера.
-4. **Защита от шелл-инъекций:** План выполняется напрямую через системные вызовы Python (`os.link`, `os.makedirs`, `subprocess.run(shell=False)`). Спецсимволы в именах релизов (`$()`, кавычки, амперсанды) безопасны.
-
----
+- **Адаптивность к любым раздачам:** агент анализирует файлы (`ffprobe`, `mkvmerge`), сверяет названия и нумерацию сезонов с IMDb и формирует единую структуру `Movies/`, `TV/`, `Books/`.
+- **Сохранность исходников:** диск с `Downloads/` и `Media/` монтируется в песочницу SBX только на чтение (`:ro`). Хардлинки (`os.link`) не дублируют место и не останавливают раздачи.
+- **Предсказуемый результат и откат:** сначала генерируется план (`plan.json` и читаемый `summary.md`), применение выполняется нативно на хосте с `ffprobe`-проверкой и журналом для отката (`undo`).
+- **Нативный GPU хоста:** перекодирование (AV1/HEVC + Opus/AAC) выполняется напрямую на видеокарте хоста без проброса GPU в microVM.
 
 ## Быстрый старт
 
-### 1. Настройка диска (`.env`) и проверка окружения
-Скопируй `.env.example` в `.env` и укажи `MEDIA_ROOT` — корень диска с папками `Downloads/` и `Media/`:
+Требования: Linux/macOS, [Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/), `ffmpeg`/`ffprobe`, `mkvtoolnix` (опционально) и разрешённый источник китов GHCR (один раз):
+
 ```bash
+sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/retr0xcc/"]'
+```
+
+### 1. Клонирование и настройка диска
+
+```bash
+git clone https://github.com/Retr0xCC/antigravity-operator.git
+cd antigravity-operator
 cp .env.example .env
-# В .env:
-# MEDIA_ROOT=/path/to/disk
-bin/operate doctor
 ```
-Проверит наличие Docker / SBX, хостовых инструментов (`ffmpeg`, `mkvmerge`), GPU, удалённых китов из `ghcr.io` (`media-operator-kit` и `antigravity-shared-kit`) и наличие `Downloads/` + `Media/` внутри `MEDIA_ROOT`.
 
-### 2. Полный цикл (Планирование + Интерактивное подтверждение)
-```bash
-# Путь можно задавать относительно MEDIA_ROOT (или абсолютный внутри MEDIA_ROOT)
-bin/operate run Downloads/Torrents/Sousou_no_Frieren --dest /path/to/disk/Media/TV
+Укажите в `.env` путь к корню диска с подпапками `Downloads/` и `Media/`:
+
+```dotenv
+MEDIA_ROOT=/path/to/disk
 ```
-1. Примонтирует `MEDIA_ROOT` в постоянную песочницу `media-operator` строго в `:ro` (`/media/input:ro`), а в промпте укажет только целевую подпапку.
-2. Выведет в терминал красивую таблицу из `out/summary.md`.
-3. Спросит: `Do you want to apply this plan on the host now? [y/N]`.
-4. При подтверждении создаст структуру каталогов и жесткие ссылки `os.link`.
 
-### 3. Раздельные шаги (Только план или Только применение)
+### 2. Проверка окружения
+
 ```bash
-# 1. Сгенерировать план в постоянной песочнице media-operator
-bin/operate plan Downloads/Torrents/Sousou_no_Frieren --out ./out
+./bin/operate doctor
+```
 
-# 2. Изучить сгенерированный отчет
+Команда проверит `sbx`, `ffmpeg`/`ffprobe`, `mkvmerge`, GPU, доступность китов `ghcr.io/retr0xcc/media-operator-kit:latest` и `ghcr.io/retr0xcc/antigravity-shared-kit:latest`, а также наличие `Downloads/` и `Media/`.
+
+### 3. Подготовка плана
+
+```bash
+# Путь можно задавать относительно MEDIA_ROOT
+./bin/operate plan Downloads/Torrents/SomeShow --mode link
+
+# Или для уже существующей папки в библиотеке со сжатием видео и аудио
+./bin/operate plan Media/TV/SomeShow --mode compress
+```
+
+При первом запуске создаётся постоянная песочница `media-operator` с общими учётными данными Antigravity (`antigravity-shared-kit`) и `:ro`-монтированием `MEDIA_ROOT`.
+
+### 4. Проверка и применение
+
+```bash
 cat ./out/summary.md
-
-# 3. Применить готовый план на хосте (пишет journal.json + бэкапы в .trash/)
-bin/operate apply ./out/plan.json
-
-# 4. Откатить изменения при необходимости
-bin/operate undo ./out/journal.json
+./bin/operate apply ./out/plan.json --dry-run
+./bin/operate apply ./out/plan.json
 ```
 
-### 4. Постоянная песочница и живая очередь GPU (`bin/operate watch`)
-По умолчанию `plan`/`run` переиспользуют постоянную песочницу `media-operator` с RO-монтированием `MEDIA_ROOT` и общей Google-авторизацией через `antigravity-shared-kit` (`--no-shared-auth` отключает, `--recreate` пересоздаст, `--ephemeral` вернёт одноразовый режим `--rm`).
-Чтобы агент внутри SBX мог запускать GPU-кодирование и `ffprobe`-проверку прямо в ходе сессии (без проброса GPU в microVM), запусти на хосте:
-```bash
-bin/operate watch --workspace ./workspace
-```
-Агент кладёт декларативные JSON-задачи (`probe`, `verify`, `link`, `remux`, `transcode`, `plan`, без произвольного shell) в `workspace/jobs/pending/<id>.json` и читает результат (`status`, `logs`, `errors`, `journal`, `probe`) из `workspace/jobs/done/<id>.json`. Для тестового фрагмента можно передать `"sample_seconds": 30` (при `src != dst`).
-
----
-
-## Режимы работы (`--mode`)
-
-| Режим | Действие | Перекодирование? | Исходные файлы | Результат |
-| :--- | :--- | :--- | :--- | :--- |
-| **`link`** *(по умолчанию)* | Жесткие ссылки (`os.link`) | Нет (0 CPU) | Не тронуты | Раздельные файлы видео, дорожек и субтитров |
-| **`remux`** | Объединение видео + внешних дорожек и шрифтов в `.mkv` | Нет (`-c copy`) | Не тронуты | Единый монолитный `.mkv` на серию |
-| **`compress`** | Аппаратное сжатие в AV1/HEVC + аудио в Opus по умолчанию | Да (GPU хоста) | Не тронуты | Сжатый файл (откат, если размер вырос) |
-| **`full`** | Ремукс всех дорожек **И** аппаратное сжатие (видео + Opus) | Да (GPU хоста) | Не тронуты | Единый сжатый `.mkv` файл |
-
-### Сжатие аудио в режимах `compress` / `full`
-По умолчанию в режимах `compress` и `full` аудио сжимается в **Opus** (`--audio-codec opus`) с автоподбором битрейта и автоматическим пропуском уже компактных дорожек (`opus` или низкобитрейтные `aac`/`mp3`):
-* `--audio-codec opus` *(по умолчанию)* — лучшее сжатие (автобитрейт: 128k для стерео, 224k для 5.1, 256k для 7.1; автоматически нормализует `5.1(side)` → `5.1` для стабильной работы `libopus`, отлично для `mpv-shim` и современных браузеров).
-* `--audio-codec aac` — максимальная совместимость со всеми браузерами (автобитрейт: 160k для стерео, 320k для 5.1).
-* `--audio-codec copy` — оставить исходное аудио без перекодирования.
-* `--audio-bitrate <value>` — явный битрейт (например, `128k` или `192k`).
-* `--audio-channels 2` — опциональный даунмикс многоканального звука в стерео (удобно для просмотра в браузере).
+При необходимости изменения откатываются командой:
 
 ```bash
-# Пример: сжать видео в AV1 и аудио в Opus (включено по умолчанию)
-bin/operate run Media/TV/SomeShow --mode compress
-
-# При необходимости оставить исходное аудио без сжатия
-bin/operate run Media/TV/SomeShow --mode compress --audio-codec copy
-
-# Или применить/переопределить сжатие аудио на уже сгенерированном плане
-bin/operate apply ./out/plan.json --audio-codec opus
+./bin/operate undo ./out/journal.json
 ```
 
----
+## Документация
 
-## Аппаратное ускорение GPU
+| Раздел | Описание |
+| :--- | :--- |
+| [docs/README.md](docs/README.md) | Оглавление и общий порядок работы |
+| [docs/modes-and-audio.md](docs/modes-and-audio.md) | Режимы `link`, `remux`, `compress`, `full`, настройка Opus/AAC и битрейтов |
+| [docs/watch-and-undo.md](docs/watch-and-undo.md) | Постоянная песочница, `--mount-root`, очередь `operate watch`, `sample_seconds`, откат `undo` |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Частые проблемы: смена диска, `--recreate`, `--no-shared-auth`, права и GPU |
 
-Хостовый лаунчер автоматически опрашивает хост перед запуском планирования:
-* **AMD Radeon (RX 7000 / RDNA 3):** аппаратный энкодер `av1_vaapi` или `hevc_vaapi`.
-* **NVIDIA GeForce (RTX 40+ / Ampere / Turing):** аппаратный энкодер `av1_nvenc` или `hevc_nvenc`.
-* **Intel Arc / UHD:** аппаратный энкодер `av1_vaapi` или `hevc_vaapi`.
-* **CPU fallback:** программный энкодер `libx265`.
+## Лицензия
 
----
-
-## Структура проекта
-
-```text
-antigravity-operator/
-├── bin/
-│   └── operate                # Единый CLI-интерфейс
-├── core/
-│   ├── cli.py                 # Диспетчер команд CLI
-│   ├── gpu.py                 # Полноценный хостовый детектор GPU
-│   ├── launcher.py            # Постоянная SBX-песочница и host_profile.json
-│   ├── plan.py                # Безопасный раннер plan.json, post-check и undo
-│   └── watcher.py             # Декларативный воркер очереди jobs/pending -> done
-├── kits/
-│   └── media-operator/        # Mixin Kit для antigravity-sbx-patched
-│       ├── spec.yaml          # Декларация кита и сетевой allowlist
-│       ├── AGENTS.md          # Инструкции агенту (SOP Jellyfin/Plex)
-│       └── Dockerfile         # Предварительно запеченные ffmpeg/mkvtoolnix
-├── recipes/                   # Оригинальные рецепты и SOP
-└── tests/
-    └── test_compatibility.py  # Набор тестов совместимости и безопасности
-```
+[MIT](LICENSE)

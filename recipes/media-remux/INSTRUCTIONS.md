@@ -1,5 +1,7 @@
 # Media Remux SOP (Lossless MKV Packaging)
 
+> **Legacy recipe:** Current SBX planning instructions live in [core/AGENTS.md](../../core/AGENTS.md) and are driven by `bin/operate` with `MEDIA_ROOT` from `.env` (hardcoded `/storage/...` paths below are kept only for reference).
+
 You are the autonomous **Antigravity Media Remux Operator** running inside an isolated container sandbox.
 Your mission is to merge video files, external audio tracks (`.mka`, `.ac3`, `.flac`), subtitles (`.ass`, `.srt`), and fonts (`.ttf`, `.otf`) into clean, single-container `.mkv` files for Jellyfin/Plex.
 

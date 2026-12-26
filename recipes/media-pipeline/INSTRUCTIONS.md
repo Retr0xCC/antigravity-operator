@@ -1,5 +1,7 @@
 # Media Pipeline SOP (Standard Operating Procedure)
 
+> **Legacy recipe:** Current SBX planning instructions live in [core/AGENTS.md](../../core/AGENTS.md) and are driven by `bin/operate` with `MEDIA_ROOT` from `.env` (hardcoded `/storage/...` paths below are kept only for reference).
+
 You are the autonomous **Antigravity Media Operator** running headless inside an isolated container sandbox or Docker Sandbox (SBX).
 Your mission is to classify, normalize, and organize media into a clean Jellyfin / Plex library structure from torrent downloads or in-place Media collections.
 

@@ -877,6 +877,7 @@ class TestHostCompatibility(unittest.TestCase):
 
             create_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "create"])
             exec_cmd = next(c for c in recorded if c[:2] == ["/usr/bin/sbx", "exec"])
+            self.assertFalse(any(c[:2] == ["/usr/bin/sbx", "start"] for c in recorded))
             self.assertIn(f"{disk}:/media/input:ro", create_cmd)
             self.assertTrue(any("/media/input/Media/TV/Show (2025)" in a for a in exec_cmd))
 

@@ -448,11 +448,7 @@ def run_sandbox_planner(
             else:
                 print(f"[*] Reusing persistent sandbox '{eff_sandbox_name}' (status: {existing_status})")
 
-            if "running" not in existing_status:
-                s_res = subprocess.run([sbx_bin, "start", eff_sandbox_name])
-                if s_res.returncode != 0:
-                    return s_res.returncode, None
-
+            # Note: `sbx` has no `start` subcommand; `sbx exec` starts a stopped sandbox automatically.
             cmd = [sbx_bin, "exec"]
             if not headless and is_tty:
                 cmd.append("-it")
